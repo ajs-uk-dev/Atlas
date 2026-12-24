@@ -99,13 +99,16 @@ internal sealed class MappingExpression<TSource, TDestination> : IMappingExpress
         TypeMap.EnsureMutable();
         var converter = new TConverter();
         Func<TSource, TDestination> del = source => converter.Convert(source, default!);
+        Func<TSource, TDestination, TDestination> update = converter.Convert;
         TypeMap.CustomConverter = del;
+        TypeMap.CustomUpdateConverter = update;
     }
 
     public void ConvertUsing(Func<TSource, TDestination> converter)
     {
         TypeMap.EnsureMutable();
         TypeMap.CustomConverter = converter;
+        TypeMap.CustomUpdateConverter = null;
     }
 
     public IMappingExpression<TSource, TDestination> Include<TDerivedSource, TDerivedDestination>()

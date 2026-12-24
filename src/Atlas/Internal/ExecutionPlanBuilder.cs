@@ -161,9 +161,18 @@ internal static class ExecutionPlanBuilder
         var srcParam = Expression.Parameter(typeMap.SourceType, "src");
         var ctxParam = Expression.Parameter(typeof(MappingContext), "ctx");
         var destParam = Expression.Parameter(typeMap.DestinationType, "dest");
-        var invoke = Expression.Invoke(Expression.Constant(typeMap.CustomConverter!), srcParam);
-        return Expression.Lambda(Expression.Block(typeof(void), invoke), srcParam, ctxParam, destParam);
+        Expression body = typeMap.CustomUpdateConverter is { } update
+            ? Expression.Invoke(Expression.Constant(update), srcParam, destParam)
+            : Expression.Throw(Expression.New(
+                AtlasMappingExceptionCtor,
+                Expression.Constant(DelegateConverterUpdateMessage(typeMap))));
+        return Expression.Lambda(Expression.Block(typeof(void), body), srcParam, ctxParam, destParam);
     }
+
+    private static string DelegateConverterUpdateMessage(TypeMap typeMap) =>
+        $"The map {typeMap.SourceType.Name} -> {typeMap.DestinationType.Name} uses a delegate converter, " +
+        "whose result cannot be written into an existing destination. Call Map<TDestination>(source), " +
+        "or register the converter with ConvertUsing<TConverter>().";
 
     private static LambdaExpression BuildUpdateInheritanceDispatch(
         LambdaExpression baseLambda,

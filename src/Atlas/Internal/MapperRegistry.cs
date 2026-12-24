@@ -129,8 +129,11 @@ internal sealed class MapperRegistry
     public PairEntry? TryGetEntry<TSource, TDestination>()
     {
         var pair = new TypePair(typeof(TSource), typeof(TDestination));
-        return _pairs.TryGetValue(pair, out var entry) ? entry : GetOrBuild(_pairs, pair, () => BuildEntry<TSource, TDestination>(pair));
+        return _pairs.TryGetValue(pair, out var entry) ? entry : AddEntry<TSource, TDestination>(pair);
     }
+
+    private PairEntry? AddEntry<TSource, TDestination>(TypePair pair) =>
+        GetOrBuild(_pairs, pair, () => BuildEntry<TSource, TDestination>(pair));
 
     private PairEntry? BuildEntry<TSource, TDestination>(TypePair pair)
     {
@@ -219,9 +222,11 @@ internal sealed class MapperRegistry
     public PairEntry GetUpdateEntry<TSource, TDestination>()
     {
         var pair = new TypePair(typeof(TSource), typeof(TDestination));
-        if (_updatePairs.TryGetValue(pair, out var entry)) return entry;
-        return GetOrBuild(_updatePairs, pair, () => BuildUpdateEntry(pair))!;
+        return _updatePairs.TryGetValue(pair, out var entry) ? entry : AddUpdateEntry(pair);
     }
+
+    private PairEntry AddUpdateEntry(TypePair pair) =>
+        GetOrBuild(_updatePairs, pair, () => BuildUpdateEntry(pair))!;
 
     private PairEntry BuildUpdateEntry(TypePair pair)
     {
