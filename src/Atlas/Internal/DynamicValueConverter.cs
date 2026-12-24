@@ -87,8 +87,32 @@ internal static class DynamicValueConverter
     {
         result = null;
         if (value is not IConvertible) return false;
-        if (!IsSupported(Type.GetTypeCode(value.GetType()), Type.GetTypeCode(target))) return false;
 
+        var from = Type.GetTypeCode(value.GetType());
+        var to = Type.GetTypeCode(target);
+        if (from is TypeCode.Object or TypeCode.DBNull) return TryConvertOpaque(value, target, to, out result);
+        return IsSupported(from, to) && TryChangeType(value, target, out result);
+    }
+
+    private static bool TryConvertOpaque(object value, Type target, TypeCode to, out object? result)
+    {
+        result = null;
+        var isConvertibleTarget = to is >= TypeCode.Boolean and <= TypeCode.Decimal or TypeCode.String;
+        if (!isConvertibleTarget) return false;
+
+        try
+        {
+            result = Convert.ChangeType(value, target, _culture);
+            return true;
+        }
+        catch (Exception ex) when (ex is InvalidCastException or FormatException or OverflowException)
+        {
+            return false;
+        }
+    }
+
+    private static bool TryChangeType(object value, Type target, out object? result)
+    {
         try
         {
             result = Convert.ChangeType(value, target, _culture);
@@ -96,13 +120,13 @@ internal static class DynamicValueConverter
         }
         catch (OverflowException)
         {
+            result = null;
             return false;
         }
     }
 
     private static bool IsSupported(TypeCode from, TypeCode to)
     {
-        if (from is TypeCode.Object or TypeCode.DBNull or TypeCode.Empty) return false;
         if (to == TypeCode.String) return true;
         if (to == TypeCode.Boolean) return from == TypeCode.Boolean || IsNumeric(from);
         if (to == TypeCode.Char) return from == TypeCode.Char || IsIntegral(from);
