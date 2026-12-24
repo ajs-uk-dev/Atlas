@@ -134,20 +134,45 @@ internal static class EnumConversions
 
     private static Expression BuildStringToEnum(Expression srcExpr, Type dstFullType, Type dstEnum, StringToEnumCache cache)
     {
-        var names = cache.GetOrCreateTypedForType(dstEnum);
-        var namesType = names.GetType();
         var text = Expression.Variable(typeof(string), "text");
         var parsed = Expression.Variable(dstEnum, "parsed");
-        var isNullable = Nullable.GetUnderlyingType(dstFullType) is not null;
+        Expression onHit = Nullable.GetUnderlyingType(dstFullType) is null ? parsed : Expression.Convert(parsed, dstFullType);
+        var lookup = Expression.Condition(
+            BuildNameLookup(cache.GetOrCreateTypedForType(dstEnum), text, parsed),
+            onHit,
+            BuildMismatchThrow(text, dstEnum, dstFullType));
 
-        Expression onNull = isNullable
+        return Expression.Block(
+            dstFullType,
+            [text, parsed],
+            Expression.Assign(text, srcExpr),
+            Expression.Condition(
+                Expression.ReferenceEqual(text, Expression.Constant(null, typeof(string))),
+                BuildNullStringResult(dstEnum, dstFullType),
+                lookup));
+    }
+
+    private static Expression BuildNameLookup(object names, Expression text, Expression parsed)
+    {
+        var namesType = names.GetType();
+        return Expression.Call(
+            Expression.Constant(names, namesType),
+            namesType.GetMethod(nameof(Dictionary<string, object>.TryGetValue))!,
+            text,
+            parsed);
+    }
+
+    private static Expression BuildNullStringResult(Type dstEnum, Type dstFullType) =>
+        Nullable.GetUnderlyingType(dstFullType) is not null
             ? Expression.Default(dstFullType)
             : Expression.Throw(
                 Expression.New(
                     AtlasMappingExceptionCtor,
                     Expression.Constant($"Cannot map null string to enum type {dstEnum.Name}.")),
                 dstFullType);
-        var onMismatch = Expression.Throw(
+
+    private static Expression BuildMismatchThrow(Expression text, Type dstEnum, Type dstFullType) =>
+        Expression.Throw(
             Expression.New(
                 AtlasMappingExceptionCtor,
                 Expression.Call(
@@ -156,16 +181,4 @@ internal static class EnumConversions
                     text,
                     Expression.Constant($"' does not match any defined name of {dstEnum.Name}."))),
             dstFullType);
-        Expression onHit = isNullable ? Expression.Convert(parsed, dstFullType) : parsed;
-        var tryGet = Expression.Call(Expression.Constant(names, namesType), namesType.GetMethod(nameof(Dictionary<string, object>.TryGetValue))!, text, parsed);
-
-        return Expression.Block(
-            dstFullType,
-            [text, parsed],
-            Expression.Assign(text, srcExpr),
-            Expression.Condition(
-                Expression.ReferenceEqual(text, Expression.Constant(null, typeof(string))),
-                onNull,
-                Expression.Condition(tryGet, onHit, onMismatch)));
-    }
 }

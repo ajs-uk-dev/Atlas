@@ -6,6 +6,9 @@ public class MapperTopLevelCollectionTests
     public class ItemDto { public int Id { get; set; } }
     public class Unmapped { }
     public class UnmappedDto { }
+    public class NoCtor { private NoCtor() { } }
+    public class WithNoCtorList { public List<Item>? Items { get; set; } }
+    public class WithNoCtorListDto { public List<NoCtor>? Items { get; set; } }
     public class DictSrc { public Dictionary<string, int>? Map { get; set; } }
     public class DictDst { public Dictionary<string, int>? Map { get; set; } }
 
@@ -153,5 +156,50 @@ public class MapperTopLevelCollectionTests
         var dst = mapper.Map<DictSrc, DictDst>(new DictSrc { Map = new Dictionary<string, int> { ["a"] = 1 } });
 
         Assert.Equal(1, dst.Map!["a"]);
+    }
+
+    [Fact]
+    public void ElementPlanThatCannotBeBuilt_EmptyAndNullOnlyCollections_StillSucceed()
+    {
+        var mapper = Create(c =>
+        {
+            c.CreateMap<Item, NoCtor>();
+            c.CreateMap<WithNoCtorList, WithNoCtorListDto>();
+        });
+
+        Assert.Empty(mapper.Map<List<Item>, List<NoCtor>>([]));
+        Assert.Single(mapper.Map<List<Item?>, List<NoCtor?>>([null]));
+        Assert.Empty(mapper.Map<WithNoCtorList, WithNoCtorListDto>(new WithNoCtorList { Items = [] }).Items!);
+    }
+
+    [Fact]
+    public void ElementPlanThatCannotBeBuilt_FailsOnTheFirstNonNullElement()
+    {
+        var mapper = Create(c => c.CreateMap<Item, NoCtor>());
+
+        Assert.Throws<InvalidOperationException>(() => mapper.Map<List<Item>, List<NoCtor>>([new Item()]));
+    }
+
+    [Fact]
+    public void UnsupportedCollectionElementDestination_EmptyOuterCollection_StillSucceeds()
+    {
+        var mapper = Create(_ => { });
+
+        Assert.Empty(mapper.Map<List<SortedDictionary<string, int>>, List<SortedDictionary<string, int>>>([]));
+        Assert.Empty(mapper.Map<List<SortedDictionary<string, int>>, SortedDictionary<string, int>[]>([]));
+    }
+
+    [Fact]
+    public void ElementMap_IsResolvedOncePerCallAndOnlyForNonNullElements()
+    {
+        var mapper = Create(c => c.CreateMap<Item, ItemDto>());
+        var config = mapper.ConfigurationProvider;
+        var pair = new Atlas.Internal.TypePair(typeof(Item), typeof(ItemDto));
+
+        mapper.Map<List<Item?>, List<ItemDto?>>([null, null]);
+        Assert.False(config.Internal_HasDelegate(pair));
+
+        mapper.Map<List<Item?>, List<ItemDto?>>([null, new Item()]);
+        Assert.Equal(1, config.Internal_CompileCountFor(pair));
     }
 }

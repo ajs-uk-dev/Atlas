@@ -132,6 +132,19 @@ internal sealed class MapperRegistry
         return _pairs.TryGetValue(pair, out var entry) ? entry : AddEntry<TSource, TDestination>(pair);
     }
 
+    /// <summary>
+    /// True when the pair has no map and is not a collection pair, so items pass through unchanged.
+    /// Compiles nothing: the identity entry is a trivial delegate.
+    /// </summary>
+    public bool IsIdentityPair<TSource, TDestination>()
+    {
+        var pair = new TypePair(typeof(TSource), typeof(TDestination));
+        if (_pairs.TryGetValue(pair, out var entry)) return entry.IsIdentity;
+        if (typeof(TSource) != typeof(TDestination)) return false;
+        if (GetTypeMap(pair) is not null || ExecutionPlanBuilder.IsCollection(typeof(TSource))) return false;
+        return AddEntry<TSource, TDestination>(pair) is { IsIdentity: true };
+    }
+
     private PairEntry? AddEntry<TSource, TDestination>(TypePair pair) =>
         GetOrBuild(_pairs, pair, () => BuildEntry<TSource, TDestination>(pair));
 

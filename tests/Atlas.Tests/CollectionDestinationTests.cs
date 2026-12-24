@@ -25,6 +25,16 @@ public class CollectionDestinationTests
     public class ItemsSrc { public List<Item>? Items { get; set; } = [new Item { Id = 1 }, new Item { Id = 2 }]; }
     public class ItemDtoSetDst { public HashSet<ItemDto>? Items { get; set; } }
 
+    public class ObjectCtorList : List<int> { public ObjectCtorList(object tag) { Tag = tag; } public object Tag { get; } }
+    public class BothCtorsList : List<int>
+    {
+        public BothCtorsList(object tag) { Tag = tag; }
+        public BothCtorsList(IEnumerable<int> items) : base(items) { }
+        public object? Tag { get; }
+    }
+    public class ObjectCtorDst { public ObjectCtorList? Values { get; set; } }
+    public class BothCtorsDst { public BothCtorsList? Values { get; set; } }
+
     private static IMapper Create(Action<MapperConfigurationExpression> configure) =>
         new MapperConfiguration(configure).CreateMapper();
 
@@ -144,6 +154,26 @@ public class CollectionDestinationTests
         var set = mapper.Map<List<Item>, HashSet<ItemDto>>([new Item { Id = 9 }]);
 
         Assert.Equal(9, Assert.Single(set).Id);
+    }
+
+    [Fact]
+    public void ConstructorTakingOnlyAnAssignableParameter_IsNotUsed()
+    {
+        Assert.False(CollectionDestinations.CanBuild(typeof(ObjectCtorList)));
+        var mapper = Create(c => c.CreateMap<IntsSrc, ObjectCtorDst>());
+
+        Assert.Throws<AtlasMappingException>(() => mapper.Map<IntsSrc, ObjectCtorDst>(new IntsSrc()));
+    }
+
+    [Fact]
+    public void ExactEnumerableConstructor_IsPreferredOverAnAssignableOne()
+    {
+        var mapper = Create(c => c.CreateMap<IntsSrc, BothCtorsDst>());
+
+        var dst = mapper.Map<IntsSrc, BothCtorsDst>(new IntsSrc());
+
+        Assert.Equal([1, 2, 2, 3], dst.Values);
+        Assert.Null(dst.Values!.Tag);
     }
 
     [Theory]

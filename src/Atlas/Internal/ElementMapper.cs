@@ -1,29 +1,20 @@
 namespace Atlas.Internal;
 
 /// <summary>
-/// Maps the elements of one collection call: resolves the element pair once, then maps each item
-/// without a lookup. A missing map only throws when a non-null item needs it.
+/// Maps the elements of one collection call. Nothing is resolved or compiled for the element pair
+/// until a non-null item needs it, and then only once per call.
 /// </summary>
-internal readonly struct ElementMapper<TSource, TDestination>
+internal struct ElementMapper<TSource, TDestination>(MapperRegistry registry)
 {
-    private readonly MapperRegistry _registry;
-    private readonly PairEntry? _entry;
-    private readonly Func<TSource, MappingContext?, TDestination>? _map;
-
-    public ElementMapper(MapperRegistry registry)
-    {
-        _registry = registry;
-        _entry = registry.TryGetEntry<TSource, TDestination>();
-        _map = _entry?.AsMap<TSource, TDestination>();
-    }
+    private Func<TSource, MappingContext?, TDestination>? _map;
 
     /// <summary>True when items are copied unchanged.</summary>
-    public bool IsIdentity => _entry is { IsIdentity: true };
+    public bool IsIdentity { get; } = registry.IsIdentityPair<TSource, TDestination>();
 
     public TDestination Map(TSource item, MappingContext? ctx)
     {
         if (item is null) return default!;
-        var map = _map ?? _registry.GetEntry<TSource, TDestination>().AsMap<TSource, TDestination>();
-        return map(item, ctx);
+        _map ??= registry.GetEntry<TSource, TDestination>().AsMap<TSource, TDestination>();
+        return _map(item, ctx);
     }
 }
