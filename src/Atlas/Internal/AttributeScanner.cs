@@ -19,6 +19,9 @@ internal static class AttributeScanner
                       && m.GetParameters().Length == 1
                       && m.GetParameters()[0].ParameterType == typeof(MemberList));
 
+    private static readonly MethodInfo CreateCallbackMethod =
+        typeof(AttributeScanner).GetMethod(nameof(CreateOptionsCallback), BindingFlags.NonPublic | BindingFlags.Static)!;
+
     private const string IgnoreMethodName =
         nameof(Atlas.Configuration.IMemberConfigurationExpression<object, object, object>.Ignore);
 
@@ -111,8 +114,7 @@ internal static class AttributeScanner
         // Check for duplicate before calling CreateMap so the conflict error names the
         // attribute as the incoming (new) registration origin — not a synthesised CreateMap<> call.
         // Accumulate (not immediate throw) so all other types in the scan complete first.
-        var existing = cfg.GetTypeMaps()
-            .FirstOrDefault(t => t.SourceType == srcType && t.DestinationType == decoratedType);
+        var existing = cfg.TryGetTypeMap(new TypePair(srcType, decoratedType));
         if (existing is not null)
         {
             errors.Add(new(srcType, decoratedType, "(register)",
@@ -125,7 +127,7 @@ internal static class AttributeScanner
         var mappingExpression = InvokeCreateMap(cfg, srcType, decoratedType, attr.MemberList);
         SetRegistrationOrigin(cfg, srcType, decoratedType, attributeOrigin);
 
-        ApplyMemberAttributes(mappingExpression, srcType, decoratedType, errors);
+        ApplyMemberAttributes(cfg, mappingExpression, srcType, decoratedType, errors);
 
         ApplyClassLevelFlags(mappingExpression, srcType, decoratedType, attr);
     }
@@ -163,7 +165,7 @@ internal static class AttributeScanner
     /// </summary>
     private static void SetRegistrationOrigin(MapperConfigurationExpression cfg, Type srcType, Type dstType, string origin)
     {
-        var tm = cfg.GetTypeMaps().FirstOrDefault(t => t.SourceType == srcType && t.DestinationType == dstType);
+        var tm = cfg.TryGetTypeMap(new TypePair(srcType, dstType));
         if (tm is not null)
         {
             tm.RegistrationOrigin = origin;
@@ -173,129 +175,180 @@ internal static class AttributeScanner
     /// <summary>
     /// Iterates destination properties and applies [Skip] / [From] / [DefaultWhenNull]
     /// per-property via reflection-built ForMember invocations. See design §5.4.
-    /// Task 6: handles [Skip] only. [From] lands in Task 7; [DefaultWhenNull] in Task 8.
     /// </summary>
-    private static void ApplyMemberAttributes(object mappingExpression, Type srcType, Type dstType, List<ConfigurationError> errors)
+    private static void ApplyMemberAttributes(
+        MapperConfigurationExpression cfg, object mappingExpression, Type srcType, Type dstType, List<ConfigurationError> errors)
     {
         var imappingExprClosed = typeof(Atlas.Configuration.IMappingExpression<,>).MakeGenericType(srcType, dstType);
         var forMemberOpen = imappingExprClosed.GetMethods()
             .Single(m => m.Name == nameof(Atlas.Configuration.IMappingExpression<object, object>.ForMember)
                       && m.IsGenericMethodDefinition);
+        var conventions = new ConventionOptions(
+            cfg.SourceMemberNamingConvention, cfg.DestinationMemberNamingConvention, cfg.CaseSensitive);
 
         foreach (var prop in dstType.GetProperties(BindingFlags.Public | BindingFlags.Instance))
         {
-            var ignore = prop.GetCustomAttribute<SkipAttribute>(inherit: false);
-            var sourceMember = prop.GetCustomAttribute<FromAttribute>(inherit: false);
-            var nullSubstitute = prop.GetCustomAttribute<DefaultWhenNullAttribute>(inherit: false);
-
-            if (ignore is null && sourceMember is null && nullSubstitute is null)
+            var memberConfigType = typeof(Atlas.Configuration.IMemberConfigurationExpression<,,>)
+                .MakeGenericType(srcType, dstType, prop.PropertyType);
+            var operations = BuildMemberOperations(prop, srcType, dstType, memberConfigType, conventions, errors);
+            if (operations.Count == 0)
                 continue;
 
-            var memberType = prop.PropertyType;
-            var imemberConfigClosed = typeof(Atlas.Configuration.IMemberConfigurationExpression<,,>)
-                .MakeGenericType(srcType, dstType, memberType);
-            var optParam = Expression.Parameter(imemberConfigClosed, "opt");
-
-            var statements = new List<Expression>();
-
-            if (ignore is not null)
-            {
-                // [Skip] short-circuits — emit only Ignore() and ignore other attributes on this property.
-                var ignoreMethod = imemberConfigClosed.GetMethod(IgnoreMethodName, Type.EmptyTypes)!;
-                statements.Add(Expression.Call(optParam, ignoreMethod));
-            }
-            else
-            {
-                Type? sourceMemberType = null;
-                if (sourceMember is not null)
-                {
-                    var sourceLambda = BuildSourcePathExpression(srcType, sourceMember.MemberName,
-                        prop.Name, dstType, errors, out sourceMemberType);
-
-                    if (sourceLambda is not null && sourceMemberType is not null)
-                    {
-                        var mapFromOpen = imemberConfigClosed.GetMethods()
-                            .Single(m => m.Name == MapFromMethodName
-                                      && m.IsGenericMethodDefinition
-                                      && m.GetParameters().Length == 1
-                                      && m.GetParameters()[0].ParameterType.IsGenericType
-                                      && m.GetParameters()[0].ParameterType.GetGenericTypeDefinition() == typeof(Expression<>));
-                        var mapFromClosed = mapFromOpen.MakeGenericMethod(sourceMemberType);
-                        statements.Add(Expression.Call(optParam, mapFromClosed,
-                            Expression.Constant(sourceLambda, sourceLambda.GetType())));
-                    }
-                }
-
-                if (nullSubstitute is not null)
-                {
-                    // Resolve TSourceMember: use SourceMember leaf if present, else convention-resolve.
-                    Type? resolvedSourceType = sourceMemberType;
-                    LambdaExpression? conventionSourceLambda = null;
-                    if (resolvedSourceType is null)
-                    {
-                        conventionSourceLambda = BuildConventionSourcePathExpression(srcType, prop);
-                        resolvedSourceType = conventionSourceLambda?.ReturnType;
-                    }
-
-                    if (resolvedSourceType is not null
-                        && ValidateNullSubstituteCompatibility(resolvedSourceType, nullSubstitute.ConstantValue,
-                                                               srcType, dstType, prop.Name, errors))
-                    {
-                        // If no [From] was present, emit MapFrom with the convention-resolved path
-                        // so the property map has a source expression. Without this, the convention engine
-                        // would skip the property (already in existingNames) leaving SourcePath = null,
-                        // and ExecutionPlanBuilder would skip the assignment entirely.
-                        if (conventionSourceLambda is not null)
-                        {
-                            var mapFromOpen = imemberConfigClosed.GetMethods()
-                                .Single(m => m.Name == MapFromMethodName
-                                          && m.IsGenericMethodDefinition
-                                          && m.GetParameters().Length == 1
-                                          && m.GetParameters()[0].ParameterType.IsGenericType
-                                          && m.GetParameters()[0].ParameterType.GetGenericTypeDefinition() == typeof(Expression<>));
-                            var mapFromClosed = mapFromOpen.MakeGenericMethod(resolvedSourceType);
-                            statements.Add(Expression.Call(optParam, mapFromClosed,
-                                Expression.Constant(conventionSourceLambda, conventionSourceLambda.GetType())));
-                        }
-
-                        var constantOverloadOpen = imemberConfigClosed.GetMethods()
-                            .Single(m => m.Name == NullSubstituteMethodName
-                                      && m.IsGenericMethodDefinition
-                                      && m.GetParameters().Length == 1
-                                      && !m.GetParameters()[0].ParameterType.IsGenericType);
-                        var constantOverloadClosed = constantOverloadOpen.MakeGenericMethod(resolvedSourceType);
-
-                        // Convert the boxed attribute constant to the resolved source type for type-correct emit.
-                        var convertedConstant = ConvertAttributeConstant(nullSubstitute.ConstantValue, resolvedSourceType);
-                        statements.Add(Expression.Call(optParam, constantOverloadClosed,
-                            Expression.Constant(convertedConstant, resolvedSourceType)));
-                    }
-                }
-            }
-
-            if (statements.Count == 0)
-                continue;
-
-            var body = statements.Count == 1 ? statements[0] : (Expression)Expression.Block(statements);
-            var actionType = typeof(Action<>).MakeGenericType(imemberConfigClosed);
-            var optionsCallback = Expression.Lambda(actionType, body, optParam).Compile();
-
-            // Build d => d.X selector
             var dstParam = Expression.Parameter(dstType, "d");
-            var memberAccess = Expression.Property(dstParam, prop);
-            var funcType = typeof(Func<,>).MakeGenericType(dstType, memberType);
-            var selector = Expression.Lambda(funcType, memberAccess, dstParam);
+            var funcType = typeof(Func<,>).MakeGenericType(dstType, prop.PropertyType);
+            var selector = Expression.Lambda(funcType, Expression.Property(dstParam, prop), dstParam);
+            var optionsCallback = CreateCallbackMethod
+                .MakeGenericMethod(srcType, dstType, prop.PropertyType)
+                .Invoke(null, [operations])!;
 
-            var forMemberClosed = forMemberOpen.MakeGenericMethod(memberType);
+            var forMemberClosed = forMemberOpen.MakeGenericMethod(prop.PropertyType);
             InvokeAndUnwrap(forMemberClosed, mappingExpression, [selector, optionsCallback]);
         }
     }
 
+    private static Action<Atlas.Configuration.IMemberConfigurationExpression<TSrc, TDst, TMember>>
+        CreateOptionsCallback<TSrc, TDst, TMember>(IReadOnlyList<Action<object>> operations) =>
+        options =>
+        {
+            foreach (var operation in operations)
+                operation(options);
+        };
+
+    private static List<Action<object>> BuildMemberOperations(
+        PropertyInfo prop, Type srcType, Type dstType, Type memberConfigType,
+        ConventionOptions conventions, List<ConfigurationError> errors)
+    {
+        var operations = new List<Action<object>>();
+
+        if (prop.GetCustomAttribute<SkipAttribute>(inherit: false) is not null)
+        {
+            // [Skip] short-circuits — emit only Ignore() and ignore other attributes on this property.
+            var ignoreMethod = memberConfigType.GetMethod(IgnoreMethodName, Type.EmptyTypes)!;
+            operations.Add(options => InvokeAndUnwrap(ignoreMethod, options, null));
+            return operations;
+        }
+
+        var fromAttribute = prop.GetCustomAttribute<FromAttribute>(inherit: false);
+        var nullSubstitute = prop.GetCustomAttribute<DefaultWhenNullAttribute>(inherit: false);
+
+        Type? sourceMemberType = null;
+        if (fromAttribute is not null)
+        {
+            var sourceLambda = BuildSourcePathExpression(srcType, fromAttribute.MemberName,
+                prop.Name, dstType, errors, out sourceMemberType);
+            if (sourceLambda is not null && sourceMemberType is not null)
+                operations.Add(MapFromOperation(memberConfigType, sourceLambda, sourceMemberType));
+        }
+
+        if (nullSubstitute is not null && !(fromAttribute is not null && sourceMemberType is null))
+        {
+            var request = new NullSubstituteRequest(nullSubstitute, prop, srcType, dstType, memberConfigType, conventions);
+            AddNullSubstituteOperations(request, sourceMemberType, operations, errors);
+        }
+
+        return operations;
+    }
+
+    private sealed record NullSubstituteRequest(
+        DefaultWhenNullAttribute Attribute,
+        PropertyInfo Property,
+        Type SourceType,
+        Type DestinationType,
+        Type MemberConfigType,
+        ConventionOptions Conventions);
+
+    private static void AddNullSubstituteOperations(
+        NullSubstituteRequest request,
+        Type? sourceMemberType,
+        List<Action<object>> operations,
+        List<ConfigurationError> errors)
+    {
+        var resolvedSourceType = sourceMemberType;
+        LambdaExpression? conventionSourceLambda = null;
+        if (resolvedSourceType is null)
+        {
+            conventionSourceLambda = BuildConventionSourcePathExpression(request.SourceType, request.Property, request.Conventions);
+            if (conventionSourceLambda is null)
+            {
+                errors.Add(NoConventionSourceError(request));
+                return;
+            }
+            resolvedSourceType = conventionSourceLambda.ReturnType;
+        }
+
+        var constantValue = request.Attribute.ConstantValue;
+        if (!ValidateNullSubstituteCompatibility(resolvedSourceType, constantValue,
+                request.SourceType, request.DestinationType, request.Property.Name, errors))
+            return;
+
+        // The convention engine skips members with an explicit binding, so one needs a source expression.
+        if (conventionSourceLambda is not null)
+            operations.Add(MapFromOperation(request.MemberConfigType, conventionSourceLambda, resolvedSourceType));
+
+        var constantOverloadClosed = request.MemberConfigType.GetMethods()
+            .Single(m => m.Name == NullSubstituteMethodName
+                      && m.IsGenericMethodDefinition
+                      && m.GetParameters().Length == 1
+                      && !m.GetParameters()[0].ParameterType.IsGenericType)
+            .MakeGenericMethod(resolvedSourceType);
+        var convertedConstant = ConvertAttributeConstant(constantValue, resolvedSourceType);
+        operations.Add(options => InvokeAndUnwrap(constantOverloadClosed, options, [convertedConstant]));
+    }
+
+    private static ConfigurationError NoConventionSourceError(NullSubstituteRequest request) =>
+        new(request.SourceType, request.DestinationType, request.Property.Name,
+            $"[DefaultWhenNull({FormatConstant(request.Attribute.ConstantValue)})] on " +
+            $"'{request.DestinationType.Name}.{request.Property.Name}' — no source member on " +
+            $"'{request.SourceType.Name}' matches '{request.Property.Name}' by convention. " +
+            $"Add [From(\"...\")] to name the source member, or remove the attribute.");
+
+    private static Action<object> MapFromOperation(Type memberConfigType, LambdaExpression sourceLambda, Type sourceMemberType)
+    {
+        var mapFromClosed = memberConfigType.GetMethods()
+            .Single(m => m.Name == MapFromMethodName
+                      && m.IsGenericMethodDefinition
+                      && m.GetParameters().Length == 1
+                      && m.GetParameters()[0].ParameterType.IsGenericType
+                      && m.GetParameters()[0].ParameterType.GetGenericTypeDefinition() == typeof(Expression<>))
+            .MakeGenericMethod(sourceMemberType);
+        return options => InvokeAndUnwrap(mapFromClosed, options, [sourceLambda]);
+    }
+
     /// <summary>
-    /// Builds a <c>Func&lt;TSrc, TMember&gt;</c> lambda for the convention-matched source member
-    /// (simple name-equality, no path walking). Returns <c>null</c> if no member is found.
+    /// Builds a <c>Func&lt;TSrc, TMember&gt;</c> lambda for the source member the naming
+    /// conventions resolve for <paramref name="destProp"/>: an exact-name public property or
+    /// field first, then the convention engine (naming conventions, flattening).
+    /// Returns <c>null</c> if no member is found.
     /// </summary>
-    private static LambdaExpression? BuildConventionSourcePathExpression(Type srcType, PropertyInfo destProp)
+    private static LambdaExpression? BuildConventionSourcePathExpression(
+        Type srcType, PropertyInfo destProp, ConventionOptions conventions)
+    {
+        var exact = BuildExactNameSourceExpression(srcType, destProp);
+        if (exact is not null) return exact;
+
+        var path = ConventionEngine.TryResolve(srcType, destProp, conventions);
+        return path is null ? null : BuildNullSafePathExpression(srcType, path.Members);
+    }
+
+    private static LambdaExpression BuildNullSafePathExpression(Type srcType, IReadOnlyList<PropertyInfo> members)
+    {
+        var srcParam = Expression.Parameter(srcType, "s");
+        Expression current = srcParam;
+        foreach (var member in members)
+        {
+            var access = Expression.Property(current, member);
+            current = current.Type.IsClass && current != srcParam
+                ? Expression.Condition(
+                    Expression.ReferenceEqual(current, Expression.Constant(null, current.Type)),
+                    Expression.Default(access.Type),
+                    access)
+                : access;
+        }
+        var funcType = typeof(Func<,>).MakeGenericType(srcType, current.Type);
+        return Expression.Lambda(funcType, current, srcParam);
+    }
+
+    private static LambdaExpression? BuildExactNameSourceExpression(Type srcType, PropertyInfo destProp)
     {
         var srcParam = Expression.Parameter(srcType, "s");
 
