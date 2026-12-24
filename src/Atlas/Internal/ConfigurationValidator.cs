@@ -68,6 +68,7 @@ internal static class ConfigurationValidator
                 .Select(p => p.DestinationPath![0].Name),
             StringComparer.Ordinal);
 
+        var validated = new HashSet<PropertyMap>();
         foreach (var prop in GetWritableProperties(tm.DestinationType))
         {
             var pm = tm.PropertyMaps.FirstOrDefault(p =>
@@ -85,26 +86,66 @@ internal static class ConfigurationValidator
                 continue;
             }
 
-            if (!pm.IsResolved)
-            {
-                if (coveredTopIntermediates.Contains(prop.Name)) continue;
-                errors.Add(new ConfigurationError(
-                    tm.SourceType, tm.DestinationType, prop.Name,
-                    "Destination member is unmapped (no source path, constant, or Ignore)."));
-                continue;
-            }
-
-            if (pm.SourcePath is not null)
-            {
-                var srcType = pm.SourcePath.Members[^1].PropertyType;
-                if (!IsAssignmentLegal(srcType, prop.PropertyType, registry))
-                {
-                    errors.Add(new ConfigurationError(
-                        tm.SourceType, tm.DestinationType, prop.Name,
-                        $"No registered map or implicit conversion from {srcType.Name} to {prop.PropertyType.Name}."));
-                }
-            }
+            validated.Add(pm);
+            ValidateBinding(tm, pm, prop.Name, prop.PropertyType, coveredTopIntermediates, registry, errors);
         }
+
+        ValidateConstructorParameters(tm, validated, coveredTopIntermediates, registry, errors);
+    }
+
+    private static void ValidateBinding(
+        TypeMap tm,
+        PropertyMap pm,
+        string memberName,
+        Type memberType,
+        ISet<string> coveredTopIntermediates,
+        MapperRegistry registry,
+        List<ConfigurationError> errors)
+    {
+        if (!pm.IsResolved)
+        {
+            if (coveredTopIntermediates.Contains(memberName)) return;
+            errors.Add(new ConfigurationError(
+                tm.SourceType, tm.DestinationType, memberName,
+                "Destination member is unmapped (no source path, constant, or Ignore)."));
+            return;
+        }
+
+        if (pm.Ignored || pm.HasConstant) return;
+        var srcType = ResolveSourceMemberType(pm);
+        if (srcType is null || IsAssignmentLegal(srcType, memberType, registry)) return;
+        errors.Add(new ConfigurationError(
+            tm.SourceType, tm.DestinationType, memberName,
+            $"No registered map or implicit conversion from {srcType.Name} to {memberType.Name}."));
+    }
+
+    private static void ValidateConstructorParameters(
+        TypeMap tm,
+        ISet<PropertyMap> validated,
+        ISet<string> coveredTopIntermediates,
+        MapperRegistry registry,
+        List<ConfigurationError> errors)
+    {
+        var ctor = SelectConstructorUsedByPlan(tm.DestinationType);
+        if (ctor is null) return;
+
+        foreach (var param in ctor.GetParameters())
+        {
+            var pm = tm.PropertyMaps.FirstOrDefault(p =>
+                p.DestinationCtorParameter is not null
+                && string.Equals(p.Name, param.Name, StringComparison.OrdinalIgnoreCase));
+            if (pm is null || validated.Contains(pm)) continue;
+            if (!pm.IsResolved && param.HasDefaultValue) continue;
+            ValidateBinding(tm, pm, pm.Name, param.ParameterType, coveredTopIntermediates, registry, errors);
+        }
+    }
+
+    private static ConstructorInfo? SelectConstructorUsedByPlan(Type destinationType)
+    {
+        if (destinationType.GetConstructor(Type.EmptyTypes) is { IsPublic: true }) return null;
+        return destinationType.GetConstructors(BindingFlags.Public | BindingFlags.Instance)
+            .OrderByDescending(c => c.GetParameters().Length)
+            .FirstOrDefault();
     }
 
     private static void ValidateSource(TypeMap tm, MapperRegistry registry, List<ConfigurationError> errors)
@@ -114,6 +155,8 @@ internal static class ConfigurationValidator
         {
             if (pm.SourcePath is { Members.Count: > 0 } sp)
                 consumed.Add(sp.Members[0].Name);
+            if (pm.CustomExpression is not null && SourceMemberUsage.Collect(pm.CustomExpression, consumed))
+                return;
         }
 
         foreach (var prop in GetReadableProperties(tm.SourceType))
@@ -129,6 +172,7 @@ internal static class ConfigurationValidator
     {
         if (dst.IsAssignableFrom(src)) return true;
         if (NumericConversions.HasImplicitConversion(src, dst)) return true;
+        if (NullableConversions.IsConvertible(src, dst)) return true;
         if (EnumConversions.HasImplicitConversion(src, dst)) return true;
         if (registry.GetTypeMap(new TypePair(src, dst)) is not null) return true;
         if (IsEnumerable(src) && IsEnumerable(dst)) return true;

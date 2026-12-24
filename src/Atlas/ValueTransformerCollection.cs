@@ -22,6 +22,7 @@ namespace Atlas;
 public sealed class ValueTransformerCollection
 {
     private readonly Dictionary<Type, List<LambdaExpression>> _byType = new();
+    private readonly Dictionary<Type, IReadOnlyList<LambdaExpression>> _readOnlyView = new();
 
     /// <summary>
     /// Registers a transformer for destination type <typeparamref name="T"/>. Multiple
@@ -38,6 +39,7 @@ public sealed class ValueTransformerCollection
         {
             list = new List<LambdaExpression>();
             _byType[key] = list;
+            _readOnlyView[key] = list;
         }
         list.Add(transformer);
         return this;
@@ -45,15 +47,7 @@ public sealed class ValueTransformerCollection
 
     /// <summary>
     /// Internal accessor used by <c>TransformerResolver</c> at config-build time.
-    /// Exposes the underlying per-type lists as read-only views.
+    /// Exposes the underlying per-type lists as a live read-only view; it does not copy.
     /// </summary>
-    internal IReadOnlyDictionary<Type, IReadOnlyList<LambdaExpression>> AllTransformers
-    {
-        get
-        {
-            return _byType.ToDictionary(
-                kv => kv.Key,
-                kv => (IReadOnlyList<LambdaExpression>)kv.Value);
-        }
-    }
+    internal IReadOnlyDictionary<Type, IReadOnlyList<LambdaExpression>> AllTransformers => _readOnlyView;
 }

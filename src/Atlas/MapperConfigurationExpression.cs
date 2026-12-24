@@ -177,6 +177,9 @@ public sealed class MapperConfigurationExpression
         }
     }
 
+    /// <summary>Registered type-map for <paramref name="pair"/>, or null. Does not copy the map list.</summary>
+    internal TypeMap? TryGetTypeMap(TypePair pair) => _typeMaps.GetValueOrDefault(pair);
+
     /// <summary>Read-only snapshot of registered type-maps. Used by tests and by MapperConfiguration.</summary>
     internal IReadOnlyList<TypeMap> GetTypeMaps() => _typeMaps.Values.ToList();
 }

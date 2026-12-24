@@ -513,7 +513,7 @@ internal static class ExecutionPlanBuilder
         var dstUnderlying = Nullable.GetUnderlyingType(targetType);
         if (srcUnderlying is not null && dstUnderlying is null
             && (srcUnderlying == targetType || NumericConversions.HasImplicitConversion(srcUnderlying, targetType)))
-            return Expression.Convert(source, targetType);
+            return Expression.Convert(Expression.Coalesce(source, Expression.Default(srcUnderlying)), targetType);
         if (srcUnderlying is null && dstUnderlying is not null
             && (source.Type == dstUnderlying || NumericConversions.HasImplicitConversion(source.Type, dstUnderlying)))
             return Expression.Convert(source, targetType);
