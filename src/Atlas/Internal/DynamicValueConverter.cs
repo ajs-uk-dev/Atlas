@@ -105,7 +105,7 @@ internal static class DynamicValueConverter
             result = Convert.ChangeType(value, target, _culture);
             return true;
         }
-        catch (Exception ex) when (ex is InvalidCastException or FormatException or OverflowException)
+        catch (Exception)
         {
             return false;
         }

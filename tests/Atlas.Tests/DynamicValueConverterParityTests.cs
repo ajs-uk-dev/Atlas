@@ -29,6 +29,27 @@ public class DynamicValueConverterParityTests
         public ulong ToUInt64(IFormatProvider? provider) => 42;
     }
 
+    public sealed class ParityUnsupportedConvertible : IConvertible
+    {
+        public TypeCode GetTypeCode() => TypeCode.Object;
+        public bool ToBoolean(IFormatProvider? provider) => throw new NotSupportedException();
+        public byte ToByte(IFormatProvider? provider) => throw new NotSupportedException();
+        public char ToChar(IFormatProvider? provider) => throw new NotSupportedException();
+        public DateTime ToDateTime(IFormatProvider? provider) => throw new NotSupportedException();
+        public decimal ToDecimal(IFormatProvider? provider) => throw new NotSupportedException();
+        public double ToDouble(IFormatProvider? provider) => throw new NotImplementedException();
+        public short ToInt16(IFormatProvider? provider) => throw new NotSupportedException();
+        public int ToInt32(IFormatProvider? provider) => throw new NotSupportedException();
+        public long ToInt64(IFormatProvider? provider) => throw new NotSupportedException();
+        public sbyte ToSByte(IFormatProvider? provider) => throw new NotSupportedException();
+        public float ToSingle(IFormatProvider? provider) => throw new NotSupportedException();
+        public string ToString(IFormatProvider? provider) => throw new NotSupportedException();
+        public object ToType(Type conversionType, IFormatProvider? provider) => throw new NotSupportedException();
+        public ushort ToUInt16(IFormatProvider? provider) => throw new NotSupportedException();
+        public uint ToUInt32(IFormatProvider? provider) => throw new NotSupportedException();
+        public ulong ToUInt64(IFormatProvider? provider) => throw new NotSupportedException();
+    }
+
     public class ParityTarget
     {
         public int Number { get; set; }
@@ -162,6 +183,34 @@ public class DynamicValueConverterParityTests
     public void TryConvert_NumberToParsedType_IsRejected(Type target)
     {
         Assert.False(DynamicValueConverter.TryConvert(5, target, out _));
+    }
+
+    [Fact]
+    public void DictToPoco_ThrowingConvertibleWithRegisteredMap_UsesTheMap()
+    {
+        var mapper = new MapperConfiguration(c =>
+            c.CreateMap<ParityUnsupportedConvertible, int>().ConvertUsing(_ => 42)).CreateMapper();
+
+        var poco = mapper.Map<ParityTarget>(new Dictionary<string, object> { ["Number"] = new ParityUnsupportedConvertible() });
+
+        Assert.Equal(42, poco.Number);
+    }
+
+    [Fact]
+    public void DictToPoco_ThrowingConvertibleWithoutMap_ThrowsAtlasMappingException()
+    {
+        var dict = new Dictionary<string, object> { ["Number"] = new ParityUnsupportedConvertible() };
+
+        var ex = Assert.Throws<AtlasMappingException>(() => Map(dict));
+
+        Assert.Contains("'Number'", ex.Message);
+        Assert.Contains(nameof(ParityUnsupportedConvertible), ex.Message);
+    }
+
+    [Fact]
+    public void TryConvert_ThrowingConvertibleToDouble_IsRejected()
+    {
+        Assert.False(DynamicValueConverter.TryConvert(new ParityUnsupportedConvertible(), typeof(double), out _));
     }
 
     private static ParityTarget Map(Dictionary<string, object> dict)
