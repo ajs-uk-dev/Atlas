@@ -193,6 +193,7 @@ internal static class ProjectionPlanBuilder
         MapperRegistry registry,
         int maxDepth)
     {
+        ProjectedCollection.ThrowIfUnsupported(sourceExpr.Type, targetType);
         var srcElem = GetEnumerableElementType(sourceExpr.Type)!;
         var dstElem = GetEnumerableElementType(targetType)!;
 

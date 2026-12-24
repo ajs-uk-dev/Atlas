@@ -14,8 +14,20 @@ namespace Atlas.Projections.Internal;
 /// </summary>
 internal static class ProjectedCollection
 {
+    public const string DiagnosticMember = "(collection)";
+
     public static bool CanBuild(Type from, Type to) =>
         ExecutionPlanBuilder.GetEnumerableElementType(from) is not null && CollectionDestinations.CanBuild(to);
+
+    /// <exception cref="AtlasProjectionException">The pair is not a collection shape the projection can build.</exception>
+    public static void ThrowIfUnsupported(Type from, Type to)
+    {
+        if (CanBuild(from, to)) return;
+        throw new AtlasProjectionException(new[]
+        {
+            new ProjectionDiagnostic(from, to, DiagnosticMember, CollectionDestinations.UnsupportedMessage(from, to))
+        });
+    }
 
     public static Expression Finish(Expression sequence, Type target, Type element)
     {

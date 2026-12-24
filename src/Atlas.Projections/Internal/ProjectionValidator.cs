@@ -118,7 +118,7 @@ internal static class ProjectionValidator
             }
             ValidateConversion(
                 member, GetEnumerableElementType(from)!, GetEnumerableElementType(to)!,
-                depth + 1, registry, visited, diagnostics, maxDepth);
+                depth, registry, visited, diagnostics, maxDepth);
             return;
         }
 
