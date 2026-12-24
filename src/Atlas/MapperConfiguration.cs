@@ -62,8 +62,9 @@ public sealed class MapperConfiguration
         // explicit config as already-attached (and convention then fills gaps).
         InheritanceMerger.Resolve(typeMaps, pairIndex);
 
+        var sourceProperties = new SourcePropertyCache();
         foreach (var tm in typeMaps)
-            ConventionEngine.ResolveMissingMembers(tm, _conventionOptions, HasRegisteredMap);
+            ConventionEngine.ResolveMissingMembers(tm, _conventionOptions, HasRegisteredMap, sourceProperties);
 
         ReverseMapMirror.Mirror(typeMaps);
 
