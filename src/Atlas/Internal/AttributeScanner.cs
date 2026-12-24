@@ -223,8 +223,7 @@ internal static class AttributeScanner
         if (prop.GetCustomAttribute<SkipAttribute>(inherit: false) is not null)
         {
             // [Skip] short-circuits — emit only Ignore() and ignore other attributes on this property.
-            var ignoreMethod = memberConfigType.GetMethod(IgnoreMethodName, Type.EmptyTypes)!;
-            operations.Add(options => InvokeAndUnwrap(ignoreMethod, options, null));
+            operations.Add(IgnoreOperation(memberConfigType));
             return operations;
         }
 
@@ -247,6 +246,12 @@ internal static class AttributeScanner
         }
 
         return operations;
+    }
+
+    private static Action<object> IgnoreOperation(Type memberConfigType)
+    {
+        var ignoreMethod = memberConfigType.GetMethod(IgnoreMethodName, Type.EmptyTypes)!;
+        return options => InvokeAndUnwrap(ignoreMethod, options, null);
     }
 
     private sealed record NullSubstituteRequest(
@@ -285,14 +290,19 @@ internal static class AttributeScanner
         if (conventionSourceLambda is not null)
             operations.Add(MapFromOperation(request.MemberConfigType, conventionSourceLambda, resolvedSourceType));
 
-        var constantOverloadClosed = request.MemberConfigType.GetMethods()
+        operations.Add(NullSubstituteOperation(request.MemberConfigType, resolvedSourceType, constantValue));
+    }
+
+    private static Action<object> NullSubstituteOperation(Type memberConfigType, Type sourceMemberType, object constantValue)
+    {
+        var constantOverloadClosed = memberConfigType.GetMethods()
             .Single(m => m.Name == NullSubstituteMethodName
                       && m.IsGenericMethodDefinition
                       && m.GetParameters().Length == 1
                       && !m.GetParameters()[0].ParameterType.IsGenericType)
-            .MakeGenericMethod(resolvedSourceType);
-        var convertedConstant = ConvertAttributeConstant(constantValue, resolvedSourceType);
-        operations.Add(options => InvokeAndUnwrap(constantOverloadClosed, options, [convertedConstant]));
+            .MakeGenericMethod(sourceMemberType);
+        var convertedConstant = ConvertAttributeConstant(constantValue, sourceMemberType);
+        return options => InvokeAndUnwrap(constantOverloadClosed, options, [convertedConstant]);
     }
 
     private static ConfigurationError NoConventionSourceError(NullSubstituteRequest request) =>
