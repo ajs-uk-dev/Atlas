@@ -128,7 +128,7 @@ internal static class ExecutionPlanBuilder
         }
 
         // Null guard outside the dispatch chain (matches v1 idiom).
-        if (typeMap.SourceType.IsClass)
+        if (CanBeNull(typeMap.SourceType))
         {
             body = Expression.Condition(
                 Expression.ReferenceEqual(srcParam, Expression.Constant(null, typeMap.SourceType)),
@@ -147,6 +147,54 @@ internal static class ExecutionPlanBuilder
         if (typeMap.IsDynamic)
             return DynamicPlanBuilder.BuildUpdate(typeMap, registry);
 
+        var lambda = typeMap.CustomConverter is not null
+            ? BuildConverterUpdateLambda(typeMap)
+            : BuildMemberUpdateLambda(typeMap, registry);
+
+        return typeMap.IncludedDerived.Count == 0
+            ? lambda
+            : BuildUpdateInheritanceDispatch(lambda, typeMap, registry);
+    }
+
+    private static LambdaExpression BuildConverterUpdateLambda(TypeMap typeMap)
+    {
+        var srcParam = Expression.Parameter(typeMap.SourceType, "src");
+        var ctxParam = Expression.Parameter(typeof(MappingContext), "ctx");
+        var destParam = Expression.Parameter(typeMap.DestinationType, "dest");
+        var invoke = Expression.Invoke(Expression.Constant(typeMap.CustomConverter!), srcParam);
+        return Expression.Lambda(Expression.Block(typeof(void), invoke), srcParam, ctxParam, destParam);
+    }
+
+    private static LambdaExpression BuildUpdateInheritanceDispatch(
+        LambdaExpression baseLambda,
+        TypeMap typeMap,
+        MapperRegistry registry)
+    {
+        var (srcParam, ctxParam, destParam) = (baseLambda.Parameters[0], baseLambda.Parameters[1], baseLambda.Parameters[2]);
+        Expression body = baseLambda.Body;
+
+        foreach (var derivedPair in ((IEnumerable<TypePair>)typeMap.IncludedDerived).Reverse())
+        {
+            var method = typeof(MappingInvoker)
+                .GetMethod(nameof(MappingInvoker.InvokeUpdate), BindingFlags.Public | BindingFlags.Static)!
+                .MakeGenericMethod(derivedPair.Source, derivedPair.Destination);
+            var update = Expression.Call(
+                method,
+                Expression.Constant(registry),
+                Expression.Convert(srcParam, derivedPair.Source),
+                ctxParam,
+                Expression.Convert(destParam, derivedPair.Destination));
+            var matches = Expression.AndAlso(
+                Expression.TypeIs(srcParam, derivedPair.Source),
+                Expression.TypeIs(destParam, derivedPair.Destination));
+            body = Expression.IfThenElse(matches, update, body);
+        }
+
+        return Expression.Lambda(body, srcParam, ctxParam, destParam);
+    }
+
+    private static LambdaExpression BuildMemberUpdateLambda(TypeMap typeMap, MapperRegistry registry)
+    {
         var srcType = typeMap.SourceType;
         var dstType = typeMap.DestinationType;
         var srcParam = Expression.Parameter(srcType, "src");
@@ -160,7 +208,7 @@ internal static class ExecutionPlanBuilder
         var locals = new List<ParameterExpression>();
 
         // ── Cache preamble: only for reference-type sources ──────────────────────
-        if (srcType.IsClass)
+        if (CanBeNull(srcType))
         {
             // Cache check: if (ctx != null && ctx.TryGet((object)src, typeof(TDst), out cached))
             //                 return;   // already being updated — skip to break cycles
@@ -237,7 +285,7 @@ internal static class ExecutionPlanBuilder
                 ? Expression.Block(statements)
                 : Expression.Empty());
 
-        if (srcType.IsClass)
+        if (CanBeNull(srcType))
         {
             body = Expression.IfThen(
                 Expression.Not(Expression.ReferenceEqual(srcParam, Expression.Constant(null, srcType))),
@@ -272,7 +320,11 @@ internal static class ExecutionPlanBuilder
         var (ctor, ctorParamMaps, propertyMaps) = ClassifyBindings(typeMap);
 
         Expression newDest;
-        if (ctor.GetParameters().Length == 0)
+        if (ctor is null)
+        {
+            newDest = Expression.Default(dstType);
+        }
+        else if (ctor.GetParameters().Length == 0)
         {
             newDest = Expression.New(ctor);
         }
@@ -319,7 +371,7 @@ internal static class ExecutionPlanBuilder
         var locals = new List<ParameterExpression> { destVar };
 
         // ── Cache preamble: only for reference-type sources ──────────────────────
-        if (srcType.IsClass)
+        if (CanBeNull(srcType))
         {
             // Declare a local to receive the out parameter from TryGet.
             var cachedVar = Expression.Variable(typeof(object), "cached");
@@ -344,7 +396,7 @@ internal static class ExecutionPlanBuilder
         statements.Add(Expression.Assign(destVar, newDest));
 
         // ── Cache register: immediately after allocation, before member emit ─────
-        if (srcType.IsClass)
+        if (CanBeNull(srcType))
         {
             // if (ctx != null) ctx.Register((object)src, typeof(TDst), (object)dest);
             statements.Add(Expression.IfThen(
@@ -394,7 +446,7 @@ internal static class ExecutionPlanBuilder
 
         Expression body = Expression.Block(locals, statements);
 
-        if (srcType.IsClass)
+        if (CanBeNull(srcType))
         {
             body = Expression.Condition(
                 Expression.ReferenceEqual(srcParam, Expression.Constant(null, srcType)),
@@ -405,14 +457,14 @@ internal static class ExecutionPlanBuilder
         return Expression.Lambda(body, srcParam, ctxParam);
     }
 
-    private static (ConstructorInfo ctor,
+    private static (ConstructorInfo? ctor,
                     IReadOnlyList<PropertyMap> ctorParamMaps,
                     IReadOnlyList<PropertyMap> propertyMaps)
         ClassifyBindings(TypeMap typeMap)
     {
         var dstType = typeMap.DestinationType;
         var parameterless = dstType.GetConstructor(Type.EmptyTypes);
-        ConstructorInfo ctor;
+        ConstructorInfo? ctor;
         if (parameterless is { IsPublic: true })
         {
             ctor = parameterless;
@@ -421,13 +473,13 @@ internal static class ExecutionPlanBuilder
         {
             ctor = dstType.GetConstructors(BindingFlags.Public | BindingFlags.Instance)
                 .OrderByDescending(c => c.GetParameters().Length)
-                .FirstOrDefault()
-                ?? throw new InvalidOperationException(
-                    $"Type {dstType.Name} has no public constructor.");
+                .FirstOrDefault();
+            if (ctor is null && !dstType.IsValueType)
+                throw new InvalidOperationException($"Type {dstType.Name} has no public constructor.");
         }
 
         var ctorParamNames = new HashSet<string>(
-            ctor.GetParameters().Select(p => p.Name ?? ""),
+            ctor?.GetParameters().Select(p => p.Name ?? "") ?? [],
             StringComparer.OrdinalIgnoreCase);
 
         var ctorParamMaps = typeMap.PropertyMaps
@@ -480,22 +532,26 @@ internal static class ExecutionPlanBuilder
     {
         Expression current = source;
         foreach (var step in path)
-        {
-            var stepProp = Expression.Property(current, step);
-            if (current.Type.IsClass)
-            {
-                current = Expression.Condition(
-                    Expression.ReferenceEqual(current, Expression.Constant(null, current.Type)),
-                    Expression.Default(stepProp.Type),
-                    stepProp);
-            }
-            else
-            {
-                current = stepProp;
-            }
-        }
+            current = BuildPathStep(current, step);
         return current;
     }
+
+    private static Expression BuildPathStep(Expression current, PropertyInfo step)
+    {
+        if (!CanBeNull(current.Type))
+            return Expression.Property(current, step);
+
+        var holder = current as ParameterExpression ?? Expression.Variable(current.Type, "step");
+        var read = Expression.Condition(
+            Expression.ReferenceEqual(holder, Expression.Constant(null, holder.Type)),
+            Expression.Default(step.PropertyType),
+            Expression.Property(holder, step));
+        return ReferenceEquals(holder, current)
+            ? read
+            : Expression.Block(read.Type, [holder], Expression.Assign(holder, current), read);
+    }
+
+    private static bool CanBeNull(Type type) => !type.IsValueType;
 
     private static Expression ConvertOrMap(Expression source, Type targetType, ParameterExpression ctxParam, MapperRegistry registry)
     {
@@ -513,7 +569,7 @@ internal static class ExecutionPlanBuilder
         var dstUnderlying = Nullable.GetUnderlyingType(targetType);
         if (srcUnderlying is not null && dstUnderlying is null
             && (srcUnderlying == targetType || NumericConversions.HasImplicitConversion(srcUnderlying, targetType)))
-            return Expression.Convert(Expression.Coalesce(source, Expression.Default(srcUnderlying)), targetType);
+            return UnwrapNullableOrDefault(source, srcUnderlying, targetType);
         if (srcUnderlying is null && dstUnderlying is not null
             && (source.Type == dstUnderlying || NumericConversions.HasImplicitConversion(source.Type, dstUnderlying)))
             return Expression.Convert(source, targetType);
@@ -532,33 +588,20 @@ internal static class ExecutionPlanBuilder
         return BuildNestedInvoke(source, targetType, ctxParam, registry);
     }
 
+    private static Expression UnwrapNullableOrDefault(Expression source, Type underlying, Type targetType)
+    {
+        var unwrapped = Expression.Coalesce(source, Expression.Default(underlying));
+        return unwrapped.Type == targetType ? unwrapped : Expression.Convert(unwrapped, targetType);
+    }
+
     private static Expression BuildNestedInvoke(Expression source, Type destType, ParameterExpression ctxParam, MapperRegistry registry)
     {
-        var method = typeof(MappingInvoker)
-            .GetMethod(nameof(MappingInvoker.Invoke), BindingFlags.Public | BindingFlags.Static)!
-            .MakeGenericMethod(source.Type, destType);
-        return Expression.Call(method, Expression.Constant(registry), source, ctxParam);
+        var (handle, invokeMethod) = PairHandle.Create(registry, source.Type, destType);
+        return Expression.Call(Expression.Constant(handle), invokeMethod, source, ctxParam);
     }
 
-    private static Expression BuildCollectionInvoke(Expression source, Type destType, ParameterExpression ctxParam, MapperRegistry registry)
-    {
-        var srcElement = GetEnumerableElementType(source.Type)!;
-        var dstElement = GetEnumerableElementType(destType)!;
-
-        var helperName = destType.IsArray
-            ? nameof(MappingInvoker.InvokeToArray)
-            : nameof(MappingInvoker.InvokeToList);
-
-        var method = typeof(MappingInvoker)
-            .GetMethod(helperName, BindingFlags.Public | BindingFlags.Static)!
-            .MakeGenericMethod(srcElement, dstElement);
-
-        var sourceAsEnumerable = source.Type.IsAssignableTo(typeof(IEnumerable<>).MakeGenericType(srcElement))
-            ? source
-            : Expression.Convert(source, typeof(IEnumerable<>).MakeGenericType(srcElement));
-
-        return Expression.Call(method, Expression.Constant(registry), sourceAsEnumerable, ctxParam);
-    }
+    private static Expression BuildCollectionInvoke(Expression source, Type destType, ParameterExpression ctxParam, MapperRegistry registry) =>
+        CollectionDestinations.BuildMapping(source, destType, ctxParam, registry);
 
     // ---- Custom converter ----
 
@@ -574,28 +617,15 @@ internal static class ExecutionPlanBuilder
 
     // ---- Collections ----
 
-    private static LambdaExpression BuildCollectionLambda(TypeMap typeMap, MapperRegistry registry)
+    private static LambdaExpression BuildCollectionLambda(TypeMap typeMap, MapperRegistry registry) =>
+        BuildCollectionLambda(typeMap.SourceType, typeMap.DestinationType, registry);
+
+    internal static LambdaExpression BuildCollectionLambda(Type sourceType, Type destinationType, MapperRegistry registry)
     {
-        var srcParam = Expression.Parameter(typeMap.SourceType, "src");
+        var srcParam = Expression.Parameter(sourceType, "src");
         var ctxParam = Expression.Parameter(typeof(MappingContext), "ctx");
-        var srcElement = GetEnumerableElementType(typeMap.SourceType)!;
-        var dstElement = GetEnumerableElementType(typeMap.DestinationType)!;
-
-        var helperName = typeMap.DestinationType.IsArray
-            ? nameof(MappingInvoker.InvokeToArray)
-            : nameof(MappingInvoker.InvokeToList);
-
-        var method = typeof(MappingInvoker)
-            .GetMethod(helperName, BindingFlags.Public | BindingFlags.Static)!
-            .MakeGenericMethod(srcElement, dstElement);
-
-        var enumerableType = typeof(IEnumerable<>).MakeGenericType(srcElement);
-        var sourceAsEnumerable = typeMap.SourceType.IsAssignableTo(enumerableType)
-            ? (Expression)srcParam
-            : Expression.Convert(srcParam, enumerableType);
-
-        var call = Expression.Call(method, Expression.Constant(registry), sourceAsEnumerable, ctxParam);
-        return Expression.Lambda(call, srcParam, ctxParam);
+        var body = CollectionDestinations.BuildMapping(srcParam, destinationType, ctxParam, registry);
+        return Expression.Lambda(body, srcParam, ctxParam);
     }
 
     // ---- Dictionaries ----
@@ -626,7 +656,7 @@ internal static class ExecutionPlanBuilder
         return true;
     }
 
-    private static bool IsDictionary(Type t) =>
+    internal static bool IsDictionary(Type t) =>
         t.IsGenericType && t.GetGenericTypeDefinition() == typeof(Dictionary<,>);
 
     internal static Type? GetEnumerableElementType(Type t)
@@ -838,10 +868,19 @@ internal static class ExecutionPlanBuilder
             // Do NOT use Expression.Invoke(transformer, current) — EF Core (and most LINQ
             // providers) cannot translate Invoke nodes to SQL; they CAN translate the inlined
             // body. The same pattern is used today by ProjectionPlanBuilder for MapFrom lambdas.
-            var paramSubst = new ParameterReplacer(transformer.Parameters[0], current);
-            current = paramSubst.Visit(transformer.Body)!;
+            current = InlineTransformer(current, transformer);
         }
         return current;
+    }
+
+    private static Expression InlineTransformer(Expression input, LambdaExpression transformer)
+    {
+        if (input is ParameterExpression or ConstantExpression)
+            return new ParameterReplacer(transformer.Parameters[0], input).Visit(transformer.Body)!;
+
+        var local = Expression.Variable(input.Type, "input");
+        var body = new ParameterReplacer(transformer.Parameters[0], local).Visit(transformer.Body)!;
+        return Expression.Block(body.Type, [local], Expression.Assign(local, input), body);
     }
 
     private static Expression SubstituteOneParam(LambdaExpression lambda, Expression param0Replacement)
@@ -850,8 +889,12 @@ internal static class ExecutionPlanBuilder
     private static Expression SubstituteTwoParams(LambdaExpression lambda,
         Expression param0Replacement, Expression param1Replacement)
     {
+        var memberParameter = lambda.Parameters[1];
+        var memberValue = param1Replacement.Type == memberParameter.Type
+            ? param1Replacement
+            : Expression.Convert(param1Replacement, memberParameter.Type);
         var afterFirst = new ParameterReplacer(lambda.Parameters[0], param0Replacement).Visit(lambda.Body)!;
-        return new ParameterReplacer(lambda.Parameters[1], param1Replacement).Visit(afterFirst)!;
+        return new ParameterReplacer(memberParameter, memberValue).Visit(afterFirst)!;
     }
 
     private sealed class ParameterReplacer(ParameterExpression from, Expression to) : ExpressionVisitor

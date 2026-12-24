@@ -13,60 +13,7 @@ internal static class MappingInvoker
     {
         if (source is null) return default!;
 
-        var pair = new TypePair(typeof(TSource), typeof(TDestination));
-        if (registry.TryGetDelegate(pair, out var cached) && cached is Func<TSource, MappingContext?, TDestination> typed)
-            return typed(source, ctx);
-
-        // If the user registered a map for this pair, use it (lazy compile). Registered maps always
-        // win over the identity short-circuit so that, e.g., a Dictionary->Dictionary map produces
-        // a new dictionary instance rather than aliasing the source.
-        if (registry.GetTypeMap(pair) is not null)
-        {
-            var del = registry.GetOrCompile(pair, p =>
-            {
-                var typeMap = registry.GetTypeMap(p)!;
-                return ExecutionPlanBuilder.Build(typeMap, registry).Compile();
-            });
-            return ((Func<TSource, MappingContext?, TDestination>)del)(source, ctx);
-        }
-
-        // Top-level collection auto-map: both sides are collections (not string, not dictionary)
-        // and no explicit collection map is registered. Map element-by-element via the same helpers
-        // the nested-property codegen uses. The element map (or identity) is resolved per element
-        // inside InvokeToList/InvokeToArray, so List<S> -> List<D> works iff S -> D is registered
-        // (or S == D). Runs before the identity short-circuit so List<T> -> List<T> yields a NEW
-        // collection rather than aliasing the source. Mirrors AutoMapper.
-        if (ExecutionPlanBuilder.IsCollection(typeof(TSource)) && ExecutionPlanBuilder.IsCollection(typeof(TDestination)))
-        {
-            var srcElem = ExecutionPlanBuilder.GetEnumerableElementType(typeof(TSource))!;
-            var dstElem = ExecutionPlanBuilder.GetEnumerableElementType(typeof(TDestination))!;
-            var helperName = typeof(TDestination).IsArray
-                ? nameof(InvokeToArray)
-                : nameof(InvokeToList);
-            var helper = typeof(MappingInvoker)
-                .GetMethod(helperName, System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static)!
-                .MakeGenericMethod(srcElem, dstElem);
-            try
-            {
-                return (TDestination)helper.Invoke(null, new object?[] { registry, source, ctx })!;
-            }
-            catch (System.Reflection.TargetInvocationException tie) when (tie.InnerException is not null)
-            {
-                // Surface the element-level failure (e.g. "No map registered for ...") rather than
-                // the reflection wrapper, preserving its original stack trace.
-                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(tie.InnerException).Throw();
-                throw; // unreachable
-            }
-        }
-
-        // No map registered. Identity short-circuit covers nested-call sites (typically primitives
-        // appearing as collection/dictionary elements where the user didn't register an explicit map).
-        // Allocation-free via Unsafe.As<,> for both reference and value types.
-        if (typeof(TSource) == typeof(TDestination))
-            return System.Runtime.CompilerServices.Unsafe.As<TSource, TDestination>(ref source);
-
-        throw new InvalidOperationException(
-            $"No map registered for {typeof(TSource).Name} -> {typeof(TDestination).Name}.");
+        return registry.GetEntry<TSource, TDestination>().AsMap<TSource, TDestination>()(source, ctx);
     }
 
     public static void InvokeUpdate<TSource, TDestination>(MapperRegistry registry, TSource source, MappingContext? ctx, TDestination destination)
@@ -74,34 +21,23 @@ internal static class MappingInvoker
         if (source is null) return;
         if (destination is null) throw new ArgumentNullException(nameof(destination));
 
-        var pair = new TypePair(typeof(TSource), typeof(TDestination));
-        if (registry.TryGetUpdateDelegate(pair, out var cached) && cached is Action<TSource, MappingContext?, TDestination> typed)
-        {
-            typed(source, ctx, destination);
-            return;
-        }
-
-        var del = registry.GetOrCompileUpdate(pair, p =>
-        {
-            var typeMap = registry.GetTypeMap(p)
-                ?? throw new InvalidOperationException(
-                    $"No map registered for {p.Source.Name} -> {p.Destination.Name}.");
-            var lambda = ExecutionPlanBuilder.BuildUpdate(typeMap, registry);
-            return lambda.Compile();
-        });
-        ((Action<TSource, MappingContext?, TDestination>)del)(source, ctx, destination);
+        registry.GetUpdateEntry<TSource, TDestination>().AsUpdate<TSource, TDestination>()(source, ctx, destination);
     }
 
     public static List<TDestination> InvokeToList<TSource, TDestination>(MapperRegistry registry, IEnumerable<TSource>? source, MappingContext? ctx)
     {
         if (source is null) return new List<TDestination>(0);
 
+        var mapper = new ElementMapper<TSource, TDestination>(registry);
+        if (mapper.IsIdentity)
+            return new List<TDestination>(System.Runtime.CompilerServices.Unsafe.As<IEnumerable<TDestination>>(source));
+
         var list = source is ICollection<TSource> coll
             ? new List<TDestination>(coll.Count)
             : new List<TDestination>();
 
         foreach (var item in source)
-            list.Add(Invoke<TSource, TDestination>(registry, item, ctx));
+            list.Add(mapper.Map(item, ctx));
 
         return list;
     }
@@ -110,18 +46,22 @@ internal static class MappingInvoker
     {
         if (source is null) return [];
 
+        var mapper = new ElementMapper<TSource, TDestination>(registry);
+        if (mapper.IsIdentity)
+            return System.Linq.Enumerable.ToArray(System.Runtime.CompilerServices.Unsafe.As<IEnumerable<TDestination>>(source));
+
         if (source is ICollection<TSource> coll)
         {
             var arr = new TDestination[coll.Count];
             var i = 0;
             foreach (var item in source)
-                arr[i++] = Invoke<TSource, TDestination>(registry, item, ctx);
+                arr[i++] = mapper.Map(item, ctx);
             return arr;
         }
 
         var list = new List<TDestination>();
         foreach (var item in source)
-            list.Add(Invoke<TSource, TDestination>(registry, item, ctx));
+            list.Add(mapper.Map(item, ctx));
         return list.ToArray();
     }
 
@@ -133,13 +73,11 @@ internal static class MappingInvoker
         where TKDest : notnull
     {
         if (source is null) return new Dictionary<TKDest, TVDest>();
+        var keys = new ElementMapper<TKSrc, TKDest>(registry);
+        var values = new ElementMapper<TVSrc, TVDest>(registry);
         var dict = new Dictionary<TKDest, TVDest>(source.Count);
         foreach (var kv in source)
-        {
-            var k = Invoke<TKSrc, TKDest>(registry, kv.Key, ctx);
-            var v = Invoke<TVSrc, TVDest>(registry, kv.Value, ctx);
-            dict[k] = v;
-        }
+            dict[keys.Map(kv.Key, ctx)] = values.Map(kv.Value, ctx);
         return dict;
     }
 

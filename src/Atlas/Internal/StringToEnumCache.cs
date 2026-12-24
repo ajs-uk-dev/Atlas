@@ -7,6 +7,7 @@ namespace Atlas.Internal;
 internal sealed class StringToEnumCache
 {
     private readonly Dictionary<Type, Dictionary<string, object>> _maps = new();
+    private readonly Dictionary<Type, object> _typedMaps = new();
     private readonly System.Threading.Lock _lock = new();
 
     public Dictionary<string, object> GetOrCreateForType(Type dstEnumType)
@@ -22,6 +23,26 @@ internal sealed class StringToEnumCache
             }
             _maps[dstEnumType] = built;
             return built;
+        }
+    }
+
+    /// <summary>
+    /// The same name-to-value table as <see cref="GetOrCreateForType"/>, typed as
+    /// <c>Dictionary&lt;string, TEnum&gt;</c> so lookups need no boxing.
+    /// </summary>
+    public object GetOrCreateTypedForType(Type dstEnumType)
+    {
+        var boxed = GetOrCreateForType(dstEnumType);
+        lock (_lock)
+        {
+            if (_typedMaps.TryGetValue(dstEnumType, out var existing)) return existing;
+            var typed = (System.Collections.IDictionary)Activator.CreateInstance(
+                typeof(Dictionary<,>).MakeGenericType(typeof(string), dstEnumType),
+                StringComparer.Ordinal)!;
+            foreach (var (name, value) in boxed)
+                typed[name] = value;
+            _typedMaps[dstEnumType] = typed;
+            return typed;
         }
     }
 }
