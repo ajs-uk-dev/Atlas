@@ -101,7 +101,7 @@ Member configuration on the base map flows to derived maps with the standard pre
 2. Base's explicit `MapFrom` / `Ignore` is inherited
 3. Convention-based match on the derived map fills the rest
 
-`ForCtorParam` and `ForPath` bindings are inherited in the same way. Included derived maps are dispatched in a stable topological order: a pair whose source type derives from (or implements) another included pair's source type comes first, and otherwise registration order is kept. A base map's hooks reach a derived map once however many include paths lead to it. An inherited `ForPath` is skipped when the derived map has its own explicit binding on the same path, a prefix of it or a longer path under it; an inherited `ForCtorParam` is matched against the constructor the plan uses for the derived type, and otherwise applies to the derived type's writable property of the same name.
+`ForCtorParam` and `ForPath` bindings are inherited in the same way. Included derived maps are dispatched in a stable topological order: a pair whose source type derives from (or implements) another included pair's source type comes first, and otherwise registration order is kept. A base map's hooks reach a derived map once however many include paths lead to it. An inherited `ForPath` is skipped when the derived map has configured an explicit binding of its own on the same path, a prefix of it or a longer path under it; an inherited `ForCtorParam` is matched against the constructor the plan uses for the derived type, and otherwise applies to the derived type's writable property of the same name, without replacing an explicit property binding.
 
 **Foot-gun**: an explicit `Ignore` on the base **overrides** convention on the derived. If you ignore `Animal.Name` on the base map, Dog will also ignore `Name` even if Dog has a matching `Name` property by convention. This is the standard semantics (consistent with AutoMapper) but commonly catches people out — keep it in mind when refactoring inheritance.
 
@@ -143,7 +143,7 @@ cfg.CreateMap<LegacyStatus, OrderStatusV2>()
 **Foot-gun guards:**
 - `Ignore(srcValue)` produces `default(TDst)`. If `default(TDst)` isn't a defined value of TDst, validation throws — use `MapValue` with an explicit dest instead.
 - `[Flags]` enums: only single-bit defined values are recognized by the auto-strategy. Combinations require explicit `MapValue` declarations.
-- `ProjectTo` translates a registered enum-to-enum map into a conditional expression (a SQL `CASE` on providers that support it) using the same per-value rules as in-memory mapping. A map with unresolved source values is rejected by projection validation, because a projection cannot throw per value. A source value outside the defined set projects to the map's `WithFallback` value when one is set, otherwise to the raw numeric value cast to the destination enum (a projection cannot throw). A collection of mapped enums projects element by element. With a registered `E1`→`E2` map, `E1?`→`E2?`, `E1?`→`E2` and `E1`→`E2?` follow in-memory mapping, which uses the default by-value conversion for these shapes (null gives `default`). A `MapFrom` that returns a different collection type whose elements are the same type or convertible is accepted (for example `MapFrom(s => s.Items.Select(i => i.Name))` into `List<string>`).
+- `ProjectTo` translates a registered enum-to-enum map into a conditional expression (a SQL `CASE` on providers that support it) using the same per-value rules as in-memory mapping. A map with unresolved source values is rejected by projection validation, because a projection cannot throw per value. A source value outside the defined set projects to the map's `WithFallback` value when one is set, otherwise to the raw numeric value cast to the destination enum (a projection cannot throw). A collection of mapped enums projects element by element. With a registered `E1`→`E2` map, `E1?`→`E2?`, `E1?`→`E2` and `E1`→`E2?` follow in-memory mapping, which uses the default by-value conversion for these shapes (null gives `default`). A `MapFrom` that returns a different collection type whose elements are the same type or convertible is accepted (for example `MapFrom(s => s.Items.Select(i => i.Name))` into `List<string>`). Destination collections are built in the same shapes as in-memory mapping: arrays, anything a `List<T>` is assignable to, `ISet<T>` / `IReadOnlySet<T>` as `HashSet<T>`, and concrete types with a public constructor whose single parameter is exactly `IEnumerable<T>`; an `IEnumerable<T>` destination stays a sequence. Any other shape is rejected by projection validation with `AtlasProjectionException`.
 
 See `docs/Atlas-Design-EnumSurface.md` for the full design.
 
@@ -657,9 +657,13 @@ Behavior summary:
 - A top-level collection or dictionary whose elements use a flagged map gets a
   reference-tracking context, and so does an unflagged base map with a flagged
   included derived map.
-- Value-type (struct) destinations take no part in reference tracking. Once a call has a
-  reference-tracking context, every map in that call uses it, flagged or not: with a top-level
-  collection that reaches a flagged map, a repeated unflagged element maps to one shared instance.
+- Once a call has a reference-tracking context, every map in that call uses it, flagged or not:
+  with a top-level collection that reaches a flagged map, a repeated unflagged element maps to
+  one shared instance. For a reference-type source, a value-type (struct) destination also uses
+  the cache as a cycle guard: a re-entrant map of a source that is already being mapped returns
+  the struct registered at the start (default or constructor-created, not yet populated), so a
+  cyclic graph terminates; the finished struct is registered again once populated, so a source
+  instance mapped a second time gets a fully populated copy.
 - Pre-population semantics: a destination is registered into the cache BEFORE
   its members are populated, which is what breaks cycles. Back-references
   resolve to the partially-constructed destination, fully populated by the
