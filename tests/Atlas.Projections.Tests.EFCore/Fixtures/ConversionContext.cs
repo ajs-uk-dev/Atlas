@@ -22,12 +22,29 @@ public class CvItemDto
     public long? Stock { get; set; }
 }
 
+public class CvOwner
+{
+    public int Id { get; set; }
+    public List<CvKindRow> Rows { get; set; } = new();
+}
+
+public class CvKindRow
+{
+    public int Id { get; set; }
+    public int OwnerId { get; set; }
+    public CvKind Kind { get; set; }
+}
+
+public class CvOwnerDto { public List<CvDtoKind> Kinds { get; set; } = new(); }
+public class CvBodiesDto { public List<string> Bodies { get; set; } = new(); }
+
 public class CvStockDto { public int Stock { get; set; } }
 public class CvKindDto { public CvDtoKind Kind { get; set; } }
 
 public sealed class ConversionContext : DbContext
 {
     public DbSet<CvItem> Items => Set<CvItem>();
+    public DbSet<CvOwner> Owners => Set<CvOwner>();
 
     public ConversionContext(DbContextOptions<ConversionContext> options) : base(options) { }
 

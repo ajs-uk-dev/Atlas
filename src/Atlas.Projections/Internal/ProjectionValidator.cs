@@ -83,14 +83,39 @@ internal static class ProjectionValidator
             return;
         }
 
-        var target = pm.DestinationType;
-        if (ScalarConversion.IsSupported(leaf, target)) return;
+        ValidateConversion(leaf, pm.DestinationType, depth, registry, visited, diagnostics, maxDepth);
+    }
+
+    private static void ValidateConversion(
+        Type from,
+        Type to,
+        int depth,
+        MapperRegistry registry,
+        HashSet<TypePair> visited,
+        List<ProjectionDiagnostic> diagnostics,
+        int maxDepth)
+    {
+        var pair = new TypePair(from, to);
+        var hasMap = registry.GetTypeMap(pair) is not null;
+        var inlinesSelfMap = from == to && from.IsClass && from != typeof(string) && hasMap;
+        if (!inlinesSelfMap && ScalarConversion.IsSupported(from, to)) return;
+        if (!inlinesSelfMap && EnumMapProjection.IsNullableShape(registry, from, to))
+        {
+            if (!EnumMapProjection.TryGetUnresolvedReasonForShape(from, to, out var shapeReason))
+                diagnostics.Add(new ProjectionDiagnostic(from, to, EnumMapProjection.DiagnosticMember, shapeReason!));
+            return;
+        }
 
         // Dictionary<,> destinations are out-of-scope for v1; the validator does not special-case them.
-        var nextPair = IsCollection(leaf) && IsCollection(target)
-            ? new TypePair(GetEnumerableElementType(leaf)!, GetEnumerableElementType(target)!)
-            : new TypePair(leaf, target);
-        Walk(nextPair, depth + 1, registry, visited, diagnostics, maxDepth);
+        if (!inlinesSelfMap && IsCollection(from) && IsCollection(to))
+        {
+            ValidateConversion(
+                GetEnumerableElementType(from)!, GetEnumerableElementType(to)!,
+                depth + 1, registry, visited, diagnostics, maxDepth);
+            return;
+        }
+
+        Walk(pair, depth + 1, registry, visited, diagnostics, maxDepth);
     }
 
     private static bool IsCollection(Type t) =>
