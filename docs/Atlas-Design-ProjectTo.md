@@ -211,15 +211,16 @@ input: MapperRegistry registry, TypePair root, int maxDepth
 output: throws AtlasProjectionException with all diagnostics, or returns silently
 
 diagnostics = []
-visited = HashSet<TypePair>()
+walkedDepths = Dictionary<TypePair, int>()     # shallowest depth each pair has been walked at
 Walk(root, depth=0)
-if diagnostics.Count > 0: throw new AtlasProjectionException(diagnostics)
+if diagnostics.Count > 0: throw new AtlasProjectionException(diagnostics without duplicates, first-seen order)
 
 Walk(pair, depth):
-  if depth >= maxDepth and registry.GetTypeMap(pair) is not an enum map: return   # depth-limited; recursive member becomes default(T)
-  if not visited.Add(pair): return   # already validated this pair on another branch
-
   tm = registry.GetTypeMap(pair)
+  if depth >= maxDepth and tm is not an enum map: return   # depth-limited; the member becomes default(T)
+  if walkedDepths[pair] <= depth: return         # already validated at least this deep into its members
+  walkedDepths[pair] = depth                     # met shallower than before: walk again
+
   if tm is null:
     diagnostics.Add(pair, "(no map registered)", $"No map registered for {pair.Source.Name} -> {pair.Destination.Name}.")
     return
@@ -250,15 +251,37 @@ Walk(pair, depth):
     if ScalarConversion.IsSupported(leaf, target): continue   # identity, assignable, implicit numeric, one-sided nullable
 
     if collection-pair:
-      Walk(new TypePair(elementSrc, elementDst), depth + 1); continue
+      ValidateCollection(new TypePair(leaf, target), depth, unwrapped = {}); continue
     if dictionary-pair:
       Walk(new TypePair(srcKey, dstKey), depth + 1)
       Walk(new TypePair(srcVal, dstVal), depth + 1); continue
 
     Walk(new TypePair(leaf, target), depth + 1)
+
+ValidateCollection(pair, depth, unwrapped):
+  if the projection cannot build pair.Destination from pair.Source (CanBuild):
+    diagnostics.Add(pair, member, unsupported-collection message)
+    return
+  element = new TypePair(elementSrc, elementDst)
+
+  if not unwrapped.Add(pair):                    # a type that contains itself
+    if registry.GetTypeMap(pair) is null:        # reported at any depth: the builder would never stop
+      diagnostics.Add(pair, "(no map registered)", ...)
+    else:
+      Walk(pair, depth + 1)
+    return
+
+  # an unmapped collection layer costs the builder a level; any other element does not
+  elementDepth = element is a collection pair with no registered map ? depth + 1 : depth
+  ValidateConversion(element, elementDepth, unwrapped)
+
+ValidateConversion(element, depth, unwrapped):   # the same steps as for a binding above
+  if ScalarConversion.IsSupported(element): return
+  if element is a collection pair: ValidateCollection(element, depth, unwrapped)
+  else: Walk(element, depth + 1)
 ```
 
-The validator is **read-only** over the type-map graph. If it returns silently, the builder is guaranteed to succeed (modulo bugs the unit tests will catch).
+The validator is **read-only** over the type-map graph. It reports missing maps only within `maxDepth` (and for a type that contains itself); any other value the builder has to convert without a registered map makes the builder throw `AtlasProjectionException` with that one diagnostic (§5.3).
 
 A `MapFrom` binding is walked by the type of its expression, in the same way as a convention-resolved path. A nested map configured with `ConvertUsing` is therefore rejected whether it is reached by convention or through a `MapFrom` binding (the builder also refuses such a map when it meets one). A registered enum-to-enum map is projected as a nested conditional expression (a SQL `CASE`) using the same per-value rules as in-memory mapping; a map with unresolved source values is rejected here because a projection cannot throw per value, and a projection cannot throw for a source value outside the defined set. A source value outside the defined set projects to the map's `WithFallback` value when one is set, otherwise to the raw numeric value cast to the destination enum (a projection cannot throw). A collection of mapped enums projects element by element. With a registered `E1`→`E2` map, `E1?`→`E2?`, `E1?`→`E2` and `E1`→`E2?` follow in-memory mapping, which uses the default by-value conversion for these shapes (null gives `default`). The validator and builder also accept a `MapFrom` that returns a different collection type whose elements are the same type or convertible (for example `MapFrom(s => s.Items.Select(i => i.Name))` into `List<string>`). Destination collections are built in the same shapes as in-memory mapping: arrays, anything a `List<T>` is assignable to, `ISet<T>` / `IReadOnlySet<T>` as `HashSet<T>`, and concrete types with a public constructor whose single parameter is exactly `IEnumerable<T>`; an `IEnumerable<T>` destination stays a sequence. Any other shape is rejected by projection validation with `AtlasProjectionException`. The enum-map checks (a `ConvertUsing` on the enum map, unresolved values) apply at any nesting depth: the `maxDepth` cut-off does not skip an enum map.
 
@@ -309,15 +332,15 @@ BuildBinding(srcExpr, pm, depth, targetType) -> Expression:
   # Nested object: a registered TypeMap exists for (pathExpr.Type, targetType).
   # The validator already proved this; the builder looks up and inlines.
   nestedTypeMap = registry.GetTypeMap(new TypePair(pathExpr.Type, targetType))
+  if nestedTypeMap is null:
+    if pathExpr.Type == targetType: return pathExpr            # identity
+    throw AtlasProjectionException("(no map registered)")      # the builder cannot convert the value, at any depth
   if nestedTypeMap is an enum-to-enum map:
     return EnumMapProjection.Build(nestedTypeMap, pathExpr)    # nested conditional (SQL CASE)
-  if nestedTypeMap is not null:
-    return BuildNestedProjection(pathExpr, nestedTypeMap, depth + 1)
-
-  return pathExpr      # identity/assignable
+  return BuildNestedProjection(pathExpr, nestedTypeMap, depth + 1)
 
 BuildNestedProjection(pathExpr, nestedTypeMap, depth):
-  if depth >= maxDepth: return Expression.Default(nestedTypeMap.DestinationType)
+  if depth >= maxDepth: return null              # cut off: BuildBinding binds default(targetType) directly
   nestedParam = Expression.Parameter(nestedTypeMap.SourceType, "n")
   nestedBody = BuildBody(nestedTypeMap, nestedParam, depth)
   inlined = ParameterReplacer.Replace(nestedBody, nestedParam, pathExpr)
@@ -353,7 +376,7 @@ BuildSelect(sourceExpr, srcElem, dstElem, depth, targetType):
 #### 5.3.1 Critical invariants
 - **No `MappingInvoker.Invoke` call appears anywhere in a built projection lambda.** Nested mapping is fully inlined. The unit test `Build_FlatPair_DoesNotContainMappingInvokerCall` is the load-bearing safety check.
 - **Null-safety wraps each nested object access in `Conditional(ReferenceEqual ?: Default : inlined)`.** EF Core translates this to a `LEFT JOIN` with appropriate null-handling. Identical idiom to v1 `ExecutionPlanBuilder.BuildPathAccess`.
-- **Every step into a mapped object checks `maxDepth`, through a single member or through a collection element.** A collection whose elements need a registered (non-enum) map at or beyond `maxDepth` is emitted as `default(collectionType)`; for a collection of collections the whole member is `default`, not a collection of nulls. Without this check a type that refers to itself through a collection (`Tree.Kids: List<Tree>`) never stops building. A collection cut this way is bound directly: its `Condition`, `PreCondition` and value transformers are not inlined, because they would be handed a null collection.
+- **Every step into a mapped object checks `maxDepth`, through a single member or through a collection element.** A collection whose elements need a registered (non-enum) map at or beyond `maxDepth` is emitted as `default(collectionType)`; for a collection of collections the whole member is `default`, not a collection of nulls. Without this check a type that refers to itself through a collection (`Tree.Kids: List<Tree>`) never stops building. A single object or collection cut this way is bound directly: its `Condition`, `PreCondition` and value transformers are not inlined, because they would be handed null.
 - **Collections produce `Enumerable.Select(...)` calls.** EF Core's expression visitor rewrites `Enumerable.*` to `Queryable.*` when the source is an `IQueryable`. This is the documented EF idiom; do not hand-build `Queryable.Select` calls (different generic-arity expectations across providers).
 
 #### 5.3.2 Helper: `ParameterReplacer`
