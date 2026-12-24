@@ -596,31 +596,12 @@ internal static class ExecutionPlanBuilder
 
     private static Expression BuildNestedInvoke(Expression source, Type destType, ParameterExpression ctxParam, MapperRegistry registry)
     {
-        var method = typeof(MappingInvoker)
-            .GetMethod(nameof(MappingInvoker.Invoke), BindingFlags.Public | BindingFlags.Static)!
-            .MakeGenericMethod(source.Type, destType);
-        return Expression.Call(method, Expression.Constant(registry), source, ctxParam);
+        var (handle, invokeMethod) = PairHandle.Create(registry, source.Type, destType);
+        return Expression.Call(Expression.Constant(handle), invokeMethod, source, ctxParam);
     }
 
-    private static Expression BuildCollectionInvoke(Expression source, Type destType, ParameterExpression ctxParam, MapperRegistry registry)
-    {
-        var srcElement = GetEnumerableElementType(source.Type)!;
-        var dstElement = GetEnumerableElementType(destType)!;
-
-        var helperName = destType.IsArray
-            ? nameof(MappingInvoker.InvokeToArray)
-            : nameof(MappingInvoker.InvokeToList);
-
-        var method = typeof(MappingInvoker)
-            .GetMethod(helperName, BindingFlags.Public | BindingFlags.Static)!
-            .MakeGenericMethod(srcElement, dstElement);
-
-        var sourceAsEnumerable = source.Type.IsAssignableTo(typeof(IEnumerable<>).MakeGenericType(srcElement))
-            ? source
-            : Expression.Convert(source, typeof(IEnumerable<>).MakeGenericType(srcElement));
-
-        return Expression.Call(method, Expression.Constant(registry), sourceAsEnumerable, ctxParam);
-    }
+    private static Expression BuildCollectionInvoke(Expression source, Type destType, ParameterExpression ctxParam, MapperRegistry registry) =>
+        CollectionDestinations.BuildMapping(source, destType, ctxParam, registry);
 
     // ---- Custom converter ----
 
@@ -636,28 +617,15 @@ internal static class ExecutionPlanBuilder
 
     // ---- Collections ----
 
-    private static LambdaExpression BuildCollectionLambda(TypeMap typeMap, MapperRegistry registry)
+    private static LambdaExpression BuildCollectionLambda(TypeMap typeMap, MapperRegistry registry) =>
+        BuildCollectionLambda(typeMap.SourceType, typeMap.DestinationType, registry);
+
+    internal static LambdaExpression BuildCollectionLambda(Type sourceType, Type destinationType, MapperRegistry registry)
     {
-        var srcParam = Expression.Parameter(typeMap.SourceType, "src");
+        var srcParam = Expression.Parameter(sourceType, "src");
         var ctxParam = Expression.Parameter(typeof(MappingContext), "ctx");
-        var srcElement = GetEnumerableElementType(typeMap.SourceType)!;
-        var dstElement = GetEnumerableElementType(typeMap.DestinationType)!;
-
-        var helperName = typeMap.DestinationType.IsArray
-            ? nameof(MappingInvoker.InvokeToArray)
-            : nameof(MappingInvoker.InvokeToList);
-
-        var method = typeof(MappingInvoker)
-            .GetMethod(helperName, BindingFlags.Public | BindingFlags.Static)!
-            .MakeGenericMethod(srcElement, dstElement);
-
-        var enumerableType = typeof(IEnumerable<>).MakeGenericType(srcElement);
-        var sourceAsEnumerable = typeMap.SourceType.IsAssignableTo(enumerableType)
-            ? (Expression)srcParam
-            : Expression.Convert(srcParam, enumerableType);
-
-        var call = Expression.Call(method, Expression.Constant(registry), sourceAsEnumerable, ctxParam);
-        return Expression.Lambda(call, srcParam, ctxParam);
+        var body = CollectionDestinations.BuildMapping(srcParam, destinationType, ctxParam, registry);
+        return Expression.Lambda(body, srcParam, ctxParam);
     }
 
     // ---- Dictionaries ----
@@ -688,7 +656,7 @@ internal static class ExecutionPlanBuilder
         return true;
     }
 
-    private static bool IsDictionary(Type t) =>
+    internal static bool IsDictionary(Type t) =>
         t.IsGenericType && t.GetGenericTypeDefinition() == typeof(Dictionary<,>);
 
     internal static Type? GetEnumerableElementType(Type t)
