@@ -102,20 +102,80 @@ public class DefaultWhenNullConventionTests
             && e.DestinationMemberName == nameof(DwncUnresolvableDestBase.Nickname)
             && e.Reason.Contains("DefaultWhenNull"));
     }
+
+    [Fact]
+    public void DefaultWhenNull_FlattenedMember_KeepsReverseUnflatteningAndForwardSubstitute()
+    {
+        var mapper = BuildMapper();
+
+        var back = mapper.Map<DwncFl>(new DwncFlDto { CustomerName = "Ann" });
+        var forward = mapper.Map<DwncFlDto>(new DwncFl { Customer = new DwncCustomer { Name = null } });
+
+        Assert.Equal("Ann", back.Customer?.Name);
+        Assert.Equal("(unknown)", forward.CustomerName);
+    }
+
+    [Fact]
+    public void DefaultWhenNull_ConventionResolvedSource_IsAMemberPathBinding()
+    {
+        var generated = DwncDynamicTypes.Create(typeof(DwncSnakeSrc), typeof(DwncSnakeDestBase), reverseMap: true);
+        var config = new MapperConfiguration(c =>
+        {
+            c.AddMaps(generated.Assembly);
+            c.SourceMemberNamingConvention = NamingConvention.SnakeCase;
+        });
+
+        var map = config.Internal_Registry.GetTypeMap(new Atlas.Internal.TypePair(typeof(DwncSnakeSrc), generated.Destination))!;
+
+        var binding = map.PropertyMaps.Single(p => p.Name == nameof(DwncSnakeDestBase.EmailAddress));
+        Assert.Equal(nameof(DwncSnakeSrc.email_address), binding.SourcePath!.Members[^1].Name);
+        Assert.Null(binding.CustomExpression);
+    }
+
+    [Fact]
+    public void DefaultWhenNull_BuildingTwiceFromOneExpression_FailsTheSameWayBothTimes()
+    {
+        var generated = DwncDynamicTypes.Create(typeof(DwncUnresolvableSrc), typeof(DwncUnresolvableDestBase));
+        var expression = new MapperConfigurationExpression();
+        expression.AddMaps(generated.Assembly);
+
+        var first = Assert.Throws<AtlasConfigurationException>(() => new MapperConfiguration(expression));
+        var second = Assert.Throws<AtlasConfigurationException>(() => new MapperConfiguration(expression));
+
+        Assert.Equal(first.Message, second.Message);
+    }
+
+    [Fact]
+    public void DefaultWhenNull_BuildingTwiceFromOneExpression_AppliesTheBindingOnce()
+    {
+        var generated = DwncDynamicTypes.Create(typeof(DwncSnakeSrc), typeof(DwncSnakeDestBase));
+        var expression = new MapperConfigurationExpression { SourceMemberNamingConvention = NamingConvention.SnakeCase };
+        expression.AddMaps(generated.Assembly);
+
+        var first = new MapperConfiguration(expression);
+        var second = new MapperConfiguration(expression);
+
+        var map = second.Internal_Registry.GetTypeMap(new Atlas.Internal.TypePair(typeof(DwncSnakeSrc), generated.Destination))!;
+        Assert.Single(map.PropertyMaps, p => p.Name == nameof(DwncSnakeDestBase.EmailAddress));
+        var dto = DwncDynamicTypes.Map<DwncSnakeDestBase>(second.CreateMapper(), new DwncSnakeSrc { email_address = null }, generated.Destination);
+        Assert.Equal("(no email)", dto.EmailAddress);
+        Assert.NotNull(first);
+    }
 }
 
 public static class DwncDynamicTypes
 {
     public sealed record Generated(Assembly Assembly, Type Destination);
 
-    public static Generated Create(Type sourceType, Type destinationBase)
+    public static Generated Create(Type sourceType, Type destinationBase, bool reverseMap = false)
     {
         var assembly = AssemblyBuilder.DefineDynamicAssembly(
             new AssemblyName("DwncDynamic" + Guid.NewGuid().ToString("N")), AssemblyBuilderAccess.Run);
         var type = assembly.DefineDynamicModule("Main")
             .DefineType("DwncGenerated", TypeAttributes.Public | TypeAttributes.Class, destinationBase);
         var mapConstructor = typeof(MapAttribute).GetConstructor([typeof(Type)])!;
-        type.SetCustomAttribute(new CustomAttributeBuilder(mapConstructor, [sourceType]));
+        var reverseProperty = typeof(MapAttribute).GetProperty(nameof(MapAttribute.ReverseMap))!;
+        type.SetCustomAttribute(new CustomAttributeBuilder(mapConstructor, [sourceType], [reverseProperty], [reverseMap]));
         type.DefineDefaultConstructor(MethodAttributes.Public);
         return new Generated(assembly, type.CreateType());
     }
@@ -162,3 +222,11 @@ public class DwncFlattenedDto
 public class DwncSnakeSrc { public string? email_address { get; set; } }
 
 public class DwncUnresolvableSrc { public string? Other { get; set; } }
+
+public class DwncFl { public DwncCustomer? Customer { get; set; } }
+[Map(typeof(DwncFl), ReverseMap = true)]
+public class DwncFlDto
+{
+    [DefaultWhenNull("(unknown)")]
+    public string CustomerName { get; set; } = "";
+}
