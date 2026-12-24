@@ -11,37 +11,34 @@ internal static class ProjectionValidator
 {
     public static void Validate(MapperRegistry registry, TypePair root, int maxDepth)
     {
-        var diagnostics = new List<ProjectionDiagnostic>();
-        var visited = new HashSet<TypePair>();
-        Walk(root, depth: 0, registry, visited, diagnostics, maxDepth);
-        if (diagnostics.Count > 0)
-            throw new AtlasProjectionException(diagnostics);
+        var context = new Context(registry, [], [], maxDepth);
+        Walk(root, depth: 0, context);
+        if (context.Diagnostics.Count > 0)
+            throw new AtlasProjectionException(context.Diagnostics.Distinct().ToList());
     }
 
-    private static void Walk(
-        TypePair pair,
-        int depth,
-        MapperRegistry registry,
-        HashSet<TypePair> visited,
-        List<ProjectionDiagnostic> diagnostics,
-        int maxDepth)
+    private static void Walk(TypePair pair, int depth, Context context)
     {
-        var tm = registry.GetTypeMap(pair);
+        var tm = context.Registry.GetTypeMap(pair);
         var isEnumMap = tm is not null && EnumMapProjection.IsEnumMap(tm);
-        if (depth >= maxDepth && !isEnumMap) return;
-        if (!visited.Add(pair)) return;
+        if (depth >= context.MaxDepth && !isEnumMap) return;
+        if (context.WalkedDepths.TryGetValue(pair, out var walkedAt) && walkedAt <= depth) return;
+        context.WalkedDepths[pair] = depth;
 
         if (tm is null)
         {
-            diagnostics.Add(new ProjectionDiagnostic(
-                pair.Source, pair.Destination, "(no map registered)",
-                $"No map registered for {pair.Source.Name} -> {pair.Destination.Name}."));
+            context.Diagnostics.Add(MissingMapDiagnostic.For(pair));
             return;
         }
 
+        ValidateTypeMap(tm, pair, depth, context);
+    }
+
+    private static void ValidateTypeMap(TypeMap tm, TypePair pair, int depth, Context context)
+    {
         if (!ProjectionCompatibility.IsTypeMapProjectable(tm, out var typeMapReason))
         {
-            diagnostics.Add(new ProjectionDiagnostic(
+            context.Diagnostics.Add(new ProjectionDiagnostic(
                 pair.Source, pair.Destination, "(whole map)", typeMapReason!));
             return;
         }
@@ -49,28 +46,21 @@ internal static class ProjectionValidator
         if (EnumMapProjection.IsEnumMap(tm))
         {
             if (!EnumMapProjection.TryGetUnresolvedReason(tm, out var enumReason))
-                diagnostics.Add(new ProjectionDiagnostic(
+                context.Diagnostics.Add(new ProjectionDiagnostic(
                     pair.Source, pair.Destination, EnumMapProjection.DiagnosticMember, enumReason!));
             return;
         }
 
         foreach (var pm in tm.PropertyMaps)
-            WalkBinding(pm, pair, depth, registry, visited, diagnostics, maxDepth);
+            WalkBinding(pm, pair, depth, context);
     }
 
-    private static void WalkBinding(
-        PropertyMap pm,
-        TypePair pair,
-        int depth,
-        MapperRegistry registry,
-        HashSet<TypePair> visited,
-        List<ProjectionDiagnostic> diagnostics,
-        int maxDepth)
+    private static void WalkBinding(PropertyMap pm, TypePair pair, int depth, Context context)
     {
         if (pm.Ignored) return;
         if (!ProjectionCompatibility.IsBindingProjectable(pm, out var bindingReason))
         {
-            diagnostics.Add(new ProjectionDiagnostic(
+            context.Diagnostics.Add(new ProjectionDiagnostic(
                 pair.Source, pair.Destination, pm.Name, bindingReason!));
             return;
         }
@@ -78,52 +68,75 @@ internal static class ProjectionValidator
         var leaf = pm.CustomExpression?.Body.Type ?? pm.SourcePath?.Members[^1].PropertyType;
         if (leaf is null)
         {
-            diagnostics.Add(new ProjectionDiagnostic(
+            context.Diagnostics.Add(new ProjectionDiagnostic(
                 pair.Source, pair.Destination, pm.Name,
                 "Unmapped — projection requires every destination binding resolved."));
             return;
         }
 
-        ValidateConversion(pm.Name, leaf, pm.DestinationType, depth, registry, visited, diagnostics, maxDepth);
+        ValidateConversion(pm.Name, new TypePair(leaf, pm.DestinationType), depth, [], context);
     }
 
     private static void ValidateConversion(
-        string member,
-        Type from,
-        Type to,
-        int depth,
-        MapperRegistry registry,
-        HashSet<TypePair> visited,
-        List<ProjectionDiagnostic> diagnostics,
-        int maxDepth)
+        string member, TypePair pair, int depth, HashSet<TypePair> unwrapped, Context context)
     {
-        var pair = new TypePair(from, to);
-        var hasMap = registry.GetTypeMap(pair) is not null;
+        var (from, to) = (pair.Source, pair.Destination);
+        var hasMap = context.Registry.GetTypeMap(pair) is not null;
         var inlinesSelfMap = from == to && from.IsClass && from != typeof(string) && hasMap;
         if (!inlinesSelfMap && ScalarConversion.IsSupported(from, to)) return;
-        if (!inlinesSelfMap && EnumMapProjection.IsNullableShape(registry, from, to))
+        if (!inlinesSelfMap && EnumMapProjection.IsNullableShape(context.Registry, from, to))
         {
             if (!EnumMapProjection.TryGetUnresolvedReasonForShape(from, to, out var shapeReason))
-                diagnostics.Add(new ProjectionDiagnostic(from, to, EnumMapProjection.DiagnosticMember, shapeReason!));
+                context.Diagnostics.Add(new ProjectionDiagnostic(
+                    from, to, EnumMapProjection.DiagnosticMember, shapeReason!));
             return;
         }
 
         // Dictionary<,> destinations are out-of-scope for v1; the validator does not special-case them.
         if (!inlinesSelfMap && IsCollection(from) && IsCollection(to))
         {
-            if (!ProjectedCollection.CanBuild(from, to))
-            {
-                diagnostics.Add(new ProjectionDiagnostic(from, to, member, CollectionDestinations.UnsupportedMessage(from, to)));
-                return;
-            }
-            ValidateConversion(
-                member, GetEnumerableElementType(from)!, GetEnumerableElementType(to)!,
-                depth, registry, visited, diagnostics, maxDepth);
+            ValidateCollection(member, pair, depth, unwrapped, context);
             return;
         }
 
-        Walk(pair, depth + 1, registry, visited, diagnostics, maxDepth);
+        Walk(pair, depth + 1, context);
     }
+
+    private static void ValidateCollection(
+        string member, TypePair pair, int depth, HashSet<TypePair> unwrapped, Context context)
+    {
+        var (from, to) = (pair.Source, pair.Destination);
+        if (!ProjectedCollection.CanBuild(from, to))
+        {
+            context.Diagnostics.Add(new ProjectionDiagnostic(
+                from, to, member, CollectionDestinations.UnsupportedMessage(from, to)));
+            return;
+        }
+
+        var element = new TypePair(GetEnumerableElementType(from)!, GetEnumerableElementType(to)!);
+        if (!unwrapped.Add(pair))
+        {
+            ValidateRepeatedCollection(pair, depth, context);
+            return;
+        }
+
+        var elementDepth = IsUnmappedCollection(element, context.Registry) ? depth + 1 : depth;
+        ValidateConversion(member, element, elementDepth, unwrapped, context);
+    }
+
+    private static void ValidateRepeatedCollection(TypePair pair, int depth, Context context)
+    {
+        if (context.Registry.GetTypeMap(pair) is null)
+            context.Diagnostics.Add(MissingMapDiagnostic.For(pair));
+        else
+            Walk(pair, depth + 1, context);
+    }
+
+    private static bool IsUnmappedCollection(TypePair pair, MapperRegistry registry) =>
+        IsCollectionPair(pair) && registry.GetTypeMap(pair) is null;
+
+    private static bool IsCollectionPair(TypePair pair) =>
+        IsCollection(pair.Source) && IsCollection(pair.Destination);
 
     private static bool IsCollection(Type t) =>
         t != typeof(string) && typeof(System.Collections.IEnumerable).IsAssignableFrom(t);
@@ -136,4 +149,10 @@ internal static class ProjectionValidator
                 return i.GetGenericArguments()[0];
         return null;
     }
+
+    private sealed record Context(
+        MapperRegistry Registry,
+        Dictionary<TypePair, int> WalkedDepths,
+        List<ProjectionDiagnostic> Diagnostics,
+        int MaxDepth);
 }

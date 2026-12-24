@@ -720,7 +720,7 @@ public class CategoryDto { public string Name { get; set; } = ""; public List<Ca
 db.Categories.Where(c => c.ParentId == null).ProjectTo<CategoryDto>(mapperConfig).ToList()
 ```
 
-The same limit applies to graphs that do not refer back to themselves: with `Shelf -> Boxes -> Items -> Labels` (four levels of mapped DTOs) `Labels` is `null` at the default depth. Pass a larger `maxDepth` to project deeper. Maps below `maxDepth` are neither validated nor built, and a collection that is cut off is `null` whatever its `Condition`, `PreCondition` or value transformers say: they are not applied to it.
+The same limit applies to graphs that do not refer back to themselves: with `Shelf -> Boxes -> Items -> Labels` (four levels of mapped DTOs) `Labels` is `null` at the default depth. Pass a larger `maxDepth` to project deeper. Maps below `maxDepth` are neither validated nor built, but a member or element the query has to convert that has no registered map is reported as `AtlasProjectionException` whatever the depth. A reference or collection that is cut off is `null` (a struct destination gets its default value) whatever its `Condition`, `PreCondition` or value transformers say: they are not applied to it.
 
 ### What ProjectTo can't translate
 

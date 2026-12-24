@@ -143,16 +143,8 @@ internal static class ProjectionPlanBuilder
         int maxDepth)
     {
         if (source.Type == targetType)
-        {
-            // For reference types with a registered map, inline the projection (handles recursive/self maps).
-            if (source.Type.IsClass && source.Type != typeof(string))
-            {
-                var selfTm = registry.GetTypeMap(new TypePair(source.Type, targetType));
-                if (selfTm is not null)
-                    return BuildNestedProjection(source, selfTm, depth + 1, registry, maxDepth);
-            }
-            return source;
-        }
+            return InlineSameType(source, targetType, depth, registry, maxDepth);
+
         var converted = ScalarConversion.TryConvert(source, targetType);
         if (converted is not null) return converted;
 
@@ -162,8 +154,9 @@ internal static class ProjectionPlanBuilder
         if (IsCollection(source.Type) && IsCollection(targetType))
             return BuildCollectionProjection(source, targetType, depth, registry, maxDepth);
 
-        var nestedTm = registry.GetTypeMap(new TypePair(source.Type, targetType));
-        if (nestedTm is null) return source; // validator should have caught this
+        var pair = new TypePair(source.Type, targetType);
+        var nestedTm = registry.GetTypeMap(pair)
+            ?? throw new AtlasProjectionException([MissingMapDiagnostic.For(pair)]);
 
         if (EnumMapProjection.IsEnumMap(nestedTm))
             return EnumMapProjection.Build(nestedTm, source);
@@ -171,15 +164,31 @@ internal static class ProjectionPlanBuilder
         return BuildNestedProjection(source, nestedTm, depth + 1, registry, maxDepth);
     }
 
-    private static Expression BuildNestedProjection(
+    private static Expression? InlineSameType(
+        Expression source,
+        Type targetType,
+        int depth,
+        MapperRegistry registry,
+        int maxDepth)
+    {
+        // For reference types with a registered map, inline the projection (handles recursive/self maps).
+        if (source.Type.IsClass && source.Type != typeof(string))
+        {
+            var selfTm = registry.GetTypeMap(new TypePair(source.Type, targetType));
+            if (selfTm is not null)
+                return BuildNestedProjection(source, selfTm, depth + 1, registry, maxDepth);
+        }
+        return source;
+    }
+
+    private static Expression? BuildNestedProjection(
         Expression pathExpr,
         TypeMap nestedTm,
         int depth,
         MapperRegistry registry,
         int maxDepth)
     {
-        if (depth >= maxDepth)
-            return Expression.Default(nestedTm.DestinationType);
+        if (depth >= maxDepth) return null;
 
         var nestedParam = Expression.Parameter(nestedTm.SourceType, "n");
         var nestedBody = BuildBody(nestedTm, nestedParam, depth, registry, maxDepth);
