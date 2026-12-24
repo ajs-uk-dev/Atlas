@@ -118,8 +118,8 @@ internal static class EnumConversions
             [input],
             Expression.Assign(input, srcExpr),
             Expression.Condition(
-                Expression.Property(input, "HasValue"),
-                BuildNameSwitch(Expression.Property(input, "Value"), srcEnum),
+                Expression.Property(input, nameof(Nullable<int>.HasValue)),
+                BuildNameSwitch(Expression.Property(input, nameof(Nullable<int>.Value)), srcEnum),
                 Expression.Constant(null, typeof(string))));
     }
 
@@ -157,7 +157,7 @@ internal static class EnumConversions
                     Expression.Constant($"' does not match any defined name of {dstEnum.Name}."))),
             dstFullType);
         Expression onHit = isNullable ? Expression.Convert(parsed, dstFullType) : parsed;
-        var tryGet = Expression.Call(Expression.Constant(names, namesType), namesType.GetMethod("TryGetValue")!, text, parsed);
+        var tryGet = Expression.Call(Expression.Constant(names, namesType), namesType.GetMethod(nameof(Dictionary<string, object>.TryGetValue))!, text, parsed);
 
         return Expression.Block(
             dstFullType,

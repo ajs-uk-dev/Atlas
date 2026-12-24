@@ -3,6 +3,8 @@ namespace Atlas.Internal;
 /// <summary>Maps a boxed source whose runtime type was resolved once for a destination type.</summary>
 internal interface IObjectMapper<out TDestination>
 {
+    /// <summary>Maps <paramref name="source"/>, whose runtime type this mapper was resolved for, to a new destination.</summary>
+    /// <exception cref="InvalidOperationException">No map covers the source type and destination.</exception>
     TDestination Map(object source);
 }
 
@@ -10,6 +12,7 @@ internal sealed class ObjectMapper<TSource, TDestination>(MapperRegistry registr
 {
     private PairEntry? _entry;
 
+    /// <inheritdoc cref="IObjectMapper{TDestination}.Map(object)" />
     public TDestination Map(object source)
     {
         var entry = Volatile.Read(ref _entry) ?? Resolve();
