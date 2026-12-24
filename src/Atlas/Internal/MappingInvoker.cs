@@ -145,11 +145,10 @@ internal static class MappingInvoker
 
     /// <summary>
     /// Per-key value coercion helper for dict→POCO codegen (Atlas v2 #10).
-    /// Tries identity → numeric/IConvertible widening → string parsing (Guid/DateTime/TimeSpan/enum)
-    /// → recursive dict→POCO → registered TypeMap (srcRuntimeType, dstType).
-    /// Throws AtlasMappingException with diagnostic info when no path applies.
-    /// Nested map dispatch goes through reflection on MappingInvoker.Invoke&lt;TSrc, TDest&gt; so
-    /// no IMapper instance flows through the compiled lambda.
+    /// Tries identity → numeric/IConvertible widening and string parsing (invariant culture) →
+    /// recursive dict→POCO → registered TypeMap (srcRuntimeType, dstType).
+    /// Throws AtlasMappingException with diagnostic info when no path applies. Errors raised by a
+    /// nested map reach the caller with their original type and stack trace.
     /// </summary>
     public static T? ConvertObjectTo<T>(object? value, MapperRegistry registry, MappingContext? ctx, string keyForDiagnostics)
     {
@@ -161,66 +160,17 @@ internal static class MappingInvoker
 
         var srcType = value.GetType();
 
-        // Numeric / IConvertible widening
-        if (TryNumericOrConvertible(value, srcType, dstType, out var numericConverted))
-            return (T?)numericConverted;
+        if (DynamicValueConverter.TryConvert(value, dstType, out var converted))
+            return (T?)converted;
 
-        // String parsing for Guid / DateTime / TimeSpan / enum / numeric-from-string
-        if (value is string s && TryParseString(s, dstType, out var parsed))
-            return (T?)parsed;
-
-        // Recursive dict→POCO via reflection on MappingInvoker.Invoke<IDictionary<string, object>, T>
         if (value is IDictionary<string, object> sub && DynamicShape.IsPocoLike(dstType))
-        {
-            var invoke = typeof(MappingInvoker)
-                .GetMethod(nameof(Invoke))!
-                .MakeGenericMethod(typeof(IDictionary<string, object>), dstType);
-            return (T?)invoke.Invoke(null, new object?[] { registry, sub, ctx });
-        }
+            return Invoke<IDictionary<string, object>, T>(registry, sub, ctx);
 
-        // Registered (srcRuntimeType, dstType) TypeMap — dispatch via reflection on Invoke<srcType, T>
         if (registry.GetTypeMap(new TypePair(srcType, dstType)) is not null)
-        {
-            var invoke = typeof(MappingInvoker)
-                .GetMethod(nameof(Invoke))!
-                .MakeGenericMethod(srcType, dstType);
-            return (T?)invoke.Invoke(null, new object?[] { registry, value, ctx });
-        }
+            return (T?)DynamicDispatch.Invoke(srcType, dstType, registry, value, ctx);
 
         throw new AtlasMappingException(
             $"Cannot convert value of type '{srcType}' at key '{keyForDiagnostics}' to '{dstType}'.");
-    }
-
-    private static bool TryNumericOrConvertible(object value, Type srcType, Type dstType, out object? converted)
-    {
-        var underlyingDst = Nullable.GetUnderlyingType(dstType) ?? dstType;
-        if (underlyingDst.IsPrimitive || underlyingDst == typeof(decimal) || underlyingDst == typeof(string))
-        {
-            try
-            {
-                converted = Convert.ChangeType(value, underlyingDst);
-                return true;
-            }
-            catch { converted = null; return false; }
-        }
-        converted = null;
-        return false;
-    }
-
-    private static bool TryParseString(string s, Type dstType, out object? parsed)
-    {
-        var underlyingDst = Nullable.GetUnderlyingType(dstType) ?? dstType;
-        if (underlyingDst == typeof(Guid)) { if (Guid.TryParse(s, out var g)) { parsed = g; return true; } }
-        if (underlyingDst == typeof(DateTime)) { if (DateTime.TryParse(s, out var d)) { parsed = d; return true; } }
-        if (underlyingDst == typeof(DateTimeOffset)) { if (DateTimeOffset.TryParse(s, out var dt)) { parsed = dt; return true; } }
-        if (underlyingDst == typeof(TimeSpan)) { if (TimeSpan.TryParse(s, out var t)) { parsed = t; return true; } }
-        if (underlyingDst.IsEnum) { if (Enum.TryParse(underlyingDst, s, ignoreCase: true, out var e)) { parsed = e; return true; } }
-        if (underlyingDst.IsPrimitive || underlyingDst == typeof(decimal))
-        {
-            try { parsed = Convert.ChangeType(s, underlyingDst); return true; } catch { /* fall through */ }
-        }
-        parsed = null;
-        return false;
     }
 
     /// <summary>
@@ -252,7 +202,7 @@ internal static class MappingInvoker
     public static List<T>? ConvertObjectToList<T>(object? value, MapperRegistry registry, MappingContext? ctx, string keyForDiagnostics)
     {
         if (value is null) return null;
-        if (value is IEnumerable enumerable)
+        if (value is IEnumerable enumerable && (value is not string || typeof(T) == typeof(char)))
         {
             var list = new List<T>();
             foreach (var item in enumerable)
@@ -279,7 +229,7 @@ internal static class MappingInvoker
         if (src is null) return null;
         var list = new List<object?>();
         foreach (var item in src)
-            list.Add(SerializeValue(item, typeof(T), registry, ctx));
+            list.Add(SerializeValue(item, registry, ctx));
         return list;
     }
 
@@ -298,38 +248,53 @@ internal static class MappingInvoker
         if (src is null) return null;
         IDictionary<string, object?> dst = new ExpandoObject();
         foreach (var kv in src)
-            dst[kv.Key.ToString()!] = SerializeValue(kv.Value, typeof(TValue), registry, ctx);
+            dst[kv.Key.ToString()!] = SerializeValue(kv.Value, registry, ctx);
         return dst;
     }
 
     /// <summary>
-    /// POCO→dict per-property emit helper. Boxes primitives, recurses through
-    /// MappingInvoker.Invoke&lt;TDecl, ExpandoObject&gt; for nested POCOs (Atlas v2 #10).
+    /// POCO→dict per-value emit helper. Decides by the runtime type of <paramref name="value"/>:
+    /// scalars (see <see cref="DynamicShape.IsScalar"/>) are stored as they are, enums as their
+    /// underlying number, dynamic dictionaries as they are, other dictionaries and collections
+    /// element by element, and any other object by recursion through
+    /// <c>Invoke&lt;TRuntime, ExpandoObject&gt;</c> (Atlas v2 #10).
     /// See docs/Atlas-Design-DynamicMapping.md §6.4.
     /// </summary>
-    public static object? SerializeValue(object? value, Type declaredType, MapperRegistry registry, MappingContext? ctx)
+    public static object? SerializeValue(object? value, MapperRegistry registry, MappingContext? ctx)
     {
         if (value is null) return null;
 
-        var underlying = Nullable.GetUnderlyingType(declaredType) ?? declaredType;
+        var runtimeType = value.GetType();
 
-        if (IsPrimitiveOrString(underlying)) return value;
-        if (underlying.IsEnum) return Convert.ChangeType(value, Enum.GetUnderlyingType(underlying));
+        if (DynamicShape.IsScalar(runtimeType)) return value;
+        if (runtimeType.IsEnum)
+            return Convert.ChangeType(value, Enum.GetUnderlyingType(runtimeType), System.Globalization.CultureInfo.InvariantCulture);
+        if (value is IDictionary<string, object>) return value;
+        if (value is IDictionary dictionary) return SerializeLooseDictionary(dictionary, registry, ctx);
+        if (value is IEnumerable enumerable) return SerializeLooseCollection(enumerable, registry, ctx);
 
-        // Nested POCO: recurse via MappingInvoker.Invoke<declaredType, ExpandoObject>
-        var invoke = typeof(MappingInvoker)
-            .GetMethod(nameof(Invoke))!
-            .MakeGenericMethod(declaredType, typeof(ExpandoObject));
-        return invoke.Invoke(null, new object?[] { registry, value, ctx });
+        return DynamicDispatch.Invoke(runtimeType, typeof(ExpandoObject), registry, value, ctx);
     }
 
-    private static bool IsPrimitiveOrString(Type t)
-        => t.IsPrimitive
-        || t == typeof(string)
-        || t == typeof(decimal)
-        || t == typeof(Guid)
-        || t == typeof(DateTime)
-        || t == typeof(DateTimeOffset)
-        || t == typeof(TimeSpan)
-        || t == typeof(byte[]);
+    private static IDictionary<string, object?> SerializeLooseDictionary(
+        IDictionary source,
+        MapperRegistry registry,
+        MappingContext? ctx)
+    {
+        IDictionary<string, object?> dst = new ExpandoObject();
+        foreach (DictionaryEntry entry in source)
+            dst[entry.Key.ToString()!] = SerializeValue(entry.Value, registry, ctx);
+        return dst;
+    }
+
+    private static List<object?> SerializeLooseCollection(
+        IEnumerable source,
+        MapperRegistry registry,
+        MappingContext? ctx)
+    {
+        var list = new List<object?>();
+        foreach (var item in source)
+            list.Add(SerializeValue(item, registry, ctx));
+        return list;
+    }
 }

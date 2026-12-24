@@ -685,8 +685,7 @@ internal static class DynamicPlanBuilder
 
         // 4. Scalar / enum / nested POCO / string — existing Task 7 SerializeValue path.
         var boxed = Expression.Convert(memberAccess, typeof(object));
-        return Expression.Call(_serializeValue, boxed,
-            Expression.Constant(srcMemberType, typeof(Type)), registryConst, ctxParam);
+        return Expression.Call(_serializeValue, boxed, registryConst, ctxParam);
     }
 
     /// <summary>
