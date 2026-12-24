@@ -331,6 +331,8 @@ BuildNestedProjection(pathExpr, nestedTypeMap, depth):
 BuildSelect(sourceExpr, srcElem, dstElem, depth, targetType):
   # Build the per-element projection lambda for the nested element TypeMap (recursive)
   elementMap = registry.GetTypeMap(new TypePair(srcElem, dstElem))   # validator guarantees non-null
+  if depth >= maxDepth and elementMap is not an enum map:
+    return Expression.Default(targetType)    # the whole collection member, same cut as BuildNestedProjection
   itemParam  = Expression.Parameter(srcElem, "i")
   itemBody   = BuildBody(elementMap, itemParam, depth)
   selector   = Expression.Lambda(itemBody, itemParam)
@@ -351,6 +353,7 @@ BuildSelect(sourceExpr, srcElem, dstElem, depth, targetType):
 #### 5.3.1 Critical invariants
 - **No `MappingInvoker.Invoke` call appears anywhere in a built projection lambda.** Nested mapping is fully inlined. The unit test `Build_FlatPair_DoesNotContainMappingInvokerCall` is the load-bearing safety check.
 - **Null-safety wraps each nested object access in `Conditional(ReferenceEqual ?: Default : inlined)`.** EF Core translates this to a `LEFT JOIN` with appropriate null-handling. Identical idiom to v1 `ExecutionPlanBuilder.BuildPathAccess`.
+- **Every step into a mapped object checks `maxDepth`, through a single member or through a collection element.** A collection whose elements need a registered (non-enum) map at or beyond `maxDepth` is emitted as `default(collectionType)`; for a collection of collections the whole member is `default`, not a collection of nulls. Without this check a type that refers to itself through a collection (`Tree.Kids: List<Tree>`) never stops building. A collection cut this way is bound directly: its `Condition`, `PreCondition` and value transformers are not inlined, because they would be handed a null collection.
 - **Collections produce `Enumerable.Select(...)` calls.** EF Core's expression visitor rewrites `Enumerable.*` to `Queryable.*` when the source is an `IQueryable`. This is the documented EF idiom; do not hand-build `Queryable.Select` calls (different generic-arity expectations across providers).
 
 #### 5.3.2 Helper: `ParameterReplacer`

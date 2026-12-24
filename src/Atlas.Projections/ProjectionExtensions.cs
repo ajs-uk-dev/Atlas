@@ -13,7 +13,10 @@ public static class ProjectionExtensions
     /// <summary>
     /// Translates the configured map for <c>(source.ElementType, TDestination)</c> and applies
     /// it via <c>Queryable.Select</c>. Throws <see cref="AtlasProjectionException"/> if any
-    /// reachable binding within <paramref name="maxDepth"/> is non-projectable.
+    /// reachable binding within <paramref name="maxDepth"/> is non-projectable. Each mapped object
+    /// costs one level, as a single member or as a collection element; a nested object or a collection
+    /// of mapped objects that would go deeper than <paramref name="maxDepth"/> is projected as
+    /// <see langword="default"/> (null).
     /// </summary>
     public static IQueryable<TDestination> ProjectTo<TDestination>(
         this IQueryable source,

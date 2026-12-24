@@ -709,7 +709,18 @@ For destination-typed filters, see §14.13 (UseAsDataSource).
 db.Orders.ProjectTo<OrderDto>(mapperConfig, maxDepth: 5).ToList()
 ```
 
-Default is `3`. Each nested DTO costs one depth level. Atlas refuses to descend deeper than `maxDepth` and returns `null` for over-deep references.
+Default is `3`. Each mapped DTO costs one depth level, whether it is a single member or an element of a collection. Atlas refuses to descend deeper than `maxDepth`: an over-deep reference is projected as `null`, and so is a whole collection whose elements would be over-deep DTOs. Collections of scalars, enums and other unmapped element types are not limited.
+
+```csharp
+public class Category    { public string Name { get; set; } = ""; public List<Category> Children { get; set; } = []; }
+public class CategoryDto { public string Name { get; set; } = ""; public List<CategoryDto> Children { get; set; } = []; }
+
+// Default depth 3: root, its children and its grandchildren are projected.
+// Each grandchild's Children is null (cut off), not an empty list.
+db.Categories.Where(c => c.ParentId == null).ProjectTo<CategoryDto>(mapperConfig).ToList()
+```
+
+The same limit applies to graphs that do not refer back to themselves: with `Shelf -> Boxes -> Items -> Labels` (four levels of mapped DTOs) `Labels` is `null` at the default depth. Pass a larger `maxDepth` to project deeper. Maps below `maxDepth` are neither validated nor built, and a collection that is cut off is `null` whatever its `Condition`, `PreCondition` or value transformers say: they are not applied to it.
 
 ### What ProjectTo can't translate
 
