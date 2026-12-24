@@ -12,6 +12,7 @@ public sealed class MapperConfigurationExpression
 {
     private readonly Dictionary<TypePair, TypeMap> _typeMaps = new();
     private readonly List<OpenGenericTypeMap> _openGenericMaps = new();
+    private readonly List<Action<ConventionOptions, List<ConfigurationError>>> _deferredBindings = new();
     private bool _built;
 
     public NamingConvention SourceMemberNamingConvention { get; set; } = NamingConvention.PascalCase;
@@ -135,6 +136,26 @@ public sealed class MapperConfigurationExpression
     }
 
     internal void MarkBuilt() => _built = true;
+
+    /// <summary>Queues a binding that needs the final convention options; run by <see cref="ResolveDeferredBindings"/>.</summary>
+    internal void AddDeferredBinding(Action<ConventionOptions, List<ConfigurationError>> binding) =>
+        _deferredBindings.Add(binding);
+
+    /// <summary>
+    /// Runs and clears the queued bindings with the configuration-level options in effect at build time.
+    /// </summary>
+    /// <exception cref="AtlasConfigurationException">Thrown with every error the bindings reported.</exception>
+    internal void ResolveDeferredBindings(ConventionOptions options)
+    {
+        var errors = new List<ConfigurationError>();
+        var bindings = _deferredBindings.ToList();
+        _deferredBindings.Clear();
+        foreach (var binding in bindings)
+            binding(options, errors);
+
+        if (errors.Count > 0)
+            throw new AtlasConfigurationException(errors);
+    }
 
     public void AddProfile<TProfile>() where TProfile : MapperProfile, new()
     {

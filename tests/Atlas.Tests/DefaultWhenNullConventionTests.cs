@@ -1,5 +1,8 @@
 #pragma warning disable IDE1006 // snake_case fixtures
 
+using System.Reflection;
+using System.Reflection.Emit;
+
 namespace Atlas.Tests;
 
 public class DefaultWhenNullConventionTests
@@ -46,34 +49,105 @@ public class DefaultWhenNullConventionTests
     }
 
     [Fact]
-    public void DefaultWhenNull_WithoutFrom_AppliesToSnakeCaseConventionSource()
+    public void DefaultWhenNull_WithoutFrom_NullInterfaceTypedIntermediateSubstitutes()
     {
-        var mapper = BuildMapper(c => c.SourceMemberNamingConvention = NamingConvention.SnakeCase);
+        var mapper = BuildMapper();
 
-        var dto = mapper.Map<DwncSnakeDto>(new DwncSnakeSrc { email_address = null });
+        var dto = mapper.Map<DwncInterfaceDto>(new DwncInterfaceSrc { Customer = null });
 
+        Assert.Equal("(unknown)", dto.CustomerName);
+    }
+
+    [Fact]
+    public void DefaultWhenNull_ConventionSetAfterAddMaps_StillResolves()
+    {
+        var generated = DwncDynamicTypes.Create(typeof(DwncSnakeSrc), typeof(DwncSnakeDestBase));
+
+        var config = new MapperConfiguration(c =>
+        {
+            c.AddMaps(generated.Assembly);
+            c.SourceMemberNamingConvention = NamingConvention.SnakeCase;
+        });
+
+        var dto = DwncDynamicTypes.Map<DwncSnakeDestBase>(config.CreateMapper(), new DwncSnakeSrc { email_address = null }, generated.Destination);
         Assert.Equal("(no email)", dto.EmailAddress);
     }
 
     [Fact]
-    public void DefaultWhenNull_WithoutFromAndNoResolvableSource_RaisesConfigurationError()
+    public void DefaultWhenNull_ConventionSetBeforeAddMaps_StillResolves()
     {
-        AtlasConfigurationException? caught = null;
-        try
-        {
-            Atlas.Internal.AttributeScanner.Discover(typeof(DwncUnresolvableDto).Assembly, new MapperConfigurationExpression());
-        }
-        catch (AtlasConfigurationException ex)
-        {
-            caught = ex;
-        }
+        var generated = DwncDynamicTypes.Create(typeof(DwncSnakeSrc), typeof(DwncSnakeDestBase));
 
-        Assert.NotNull(caught);
-        Assert.Contains(caught!.Errors, e =>
-            e.DestinationType == typeof(DwncUnresolvableDto)
-            && e.DestinationMemberName == nameof(DwncUnresolvableDto.Nickname)
+        var config = new MapperConfiguration(c =>
+        {
+            c.SourceMemberNamingConvention = NamingConvention.SnakeCase;
+            c.AddMaps(generated.Assembly);
+        });
+
+        var dto = DwncDynamicTypes.Map<DwncSnakeDestBase>(config.CreateMapper(), new DwncSnakeSrc { email_address = null }, generated.Destination);
+        Assert.Equal("(no email)", dto.EmailAddress);
+    }
+
+    [Fact]
+    public void DefaultWhenNull_WithoutFromAndNoResolvableSource_RaisesConfigurationErrorWhenBuilt()
+    {
+        var generated = DwncDynamicTypes.Create(typeof(DwncUnresolvableSrc), typeof(DwncUnresolvableDestBase));
+        var expression = new MapperConfigurationExpression();
+        expression.AddMaps(generated.Assembly);
+
+        var ex = Assert.Throws<AtlasConfigurationException>(() => new MapperConfiguration(expression));
+
+        Assert.Contains(ex.Errors, e =>
+            e.DestinationType == generated.Destination
+            && e.DestinationMemberName == nameof(DwncUnresolvableDestBase.Nickname)
             && e.Reason.Contains("DefaultWhenNull"));
     }
+}
+
+public static class DwncDynamicTypes
+{
+    public sealed record Generated(Assembly Assembly, Type Destination);
+
+    public static Generated Create(Type sourceType, Type destinationBase)
+    {
+        var assembly = AssemblyBuilder.DefineDynamicAssembly(
+            new AssemblyName("DwncDynamic" + Guid.NewGuid().ToString("N")), AssemblyBuilderAccess.Run);
+        var type = assembly.DefineDynamicModule("Main")
+            .DefineType("DwncGenerated", TypeAttributes.Public | TypeAttributes.Class, destinationBase);
+        var mapConstructor = typeof(MapAttribute).GetConstructor([typeof(Type)])!;
+        type.SetCustomAttribute(new CustomAttributeBuilder(mapConstructor, [sourceType]));
+        type.DefineDefaultConstructor(MethodAttributes.Public);
+        return new Generated(assembly, type.CreateType());
+    }
+
+    public static T Map<T>(IMapper mapper, object source, Type destination)
+    {
+        var map = typeof(IMapper).GetMethods().Single(m =>
+            m.Name == nameof(IMapper.Map) && m.GetGenericArguments().Length == 1 && m.GetParameters().Length == 1
+            && m.GetParameters()[0].ParameterType == typeof(object));
+        return (T)map.MakeGenericMethod(destination).Invoke(mapper, [source])!;
+    }
+}
+
+public class DwncSnakeDestBase
+{
+    [DefaultWhenNull("(no email)")]
+    public string EmailAddress { get; set; } = "";
+}
+
+public class DwncUnresolvableDestBase
+{
+    [DefaultWhenNull("none")]
+    public string Nickname { get; set; } = "";
+}
+
+public interface IDwncCustomer { string? Name { get; } }
+public class DwncInterfaceSrc { public IDwncCustomer? Customer { get; set; } }
+[Map(typeof(DwncInterfaceSrc))]
+public class DwncInterfaceDto
+{
+    [DefaultWhenNull("(unknown)")]
+    public string CustomerName { get; set; } = "";
 }
 
 public class DwncCustomer { public string? Name { get; set; } }
@@ -86,17 +160,5 @@ public class DwncFlattenedDto
 }
 
 public class DwncSnakeSrc { public string? email_address { get; set; } }
-[Map(typeof(DwncSnakeSrc))]
-public class DwncSnakeDto
-{
-    [DefaultWhenNull("(no email)")]
-    public string EmailAddress { get; set; } = "";
-}
 
 public class DwncUnresolvableSrc { public string? Other { get; set; } }
-[Map(typeof(DwncUnresolvableSrc))]
-public class DwncUnresolvableDto
-{
-    [DefaultWhenNull("none")]
-    public string Nickname { get; set; } = "";
-}
