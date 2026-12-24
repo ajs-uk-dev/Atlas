@@ -86,8 +86,15 @@ internal static class CollectionDestinations
         if (IsSetInterface(destination, element))
             return new DestinationPlan(DestinationKind.Set, element, null);
 
-        var constructor = destination.IsAbstract ? null : destination.GetConstructor([EnumerableOf(element)]);
+        var constructor = destination.IsAbstract ? null : EnumerableConstructor(destination, element);
         return constructor is null ? null : new DestinationPlan(DestinationKind.Constructed, element, constructor);
+    }
+
+    private static ConstructorInfo? EnumerableConstructor(Type destination, Type element)
+    {
+        var enumerable = EnumerableOf(element);
+        return destination.GetConstructors().FirstOrDefault(constructor =>
+            constructor.GetParameters() is [{ } parameter] && parameter.ParameterType == enumerable);
     }
 
     private static bool IsSetInterface(Type destination, Type element) =>

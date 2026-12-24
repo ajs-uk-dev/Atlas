@@ -217,7 +217,7 @@ internal static class ExecutionPlanBuilder
         var locals = new List<ParameterExpression>();
 
         // ── Cache preamble: only for reference-type sources ──────────────────────
-        if (CanBeNull(srcType))
+        if (UsesReferenceCache(srcType, dstType))
         {
             // Cache check: if (ctx != null && ctx.TryGet((object)src, typeof(TDst), out cached))
             //                 return;   // already being updated — skip to break cycles
@@ -380,7 +380,7 @@ internal static class ExecutionPlanBuilder
         var locals = new List<ParameterExpression> { destVar };
 
         // ── Cache preamble: only for reference-type sources ──────────────────────
-        if (CanBeNull(srcType))
+        if (UsesReferenceCache(srcType, dstType))
         {
             // Declare a local to receive the out parameter from TryGet.
             var cachedVar = Expression.Variable(typeof(object), "cached");
@@ -405,7 +405,7 @@ internal static class ExecutionPlanBuilder
         statements.Add(Expression.Assign(destVar, newDest));
 
         // ── Cache register: immediately after allocation, before member emit ─────
-        if (CanBeNull(srcType))
+        if (UsesReferenceCache(srcType, dstType))
         {
             // if (ctx != null) ctx.Register((object)src, typeof(TDst), (object)dest);
             statements.Add(Expression.IfThen(
@@ -561,6 +561,9 @@ internal static class ExecutionPlanBuilder
     }
 
     private static bool CanBeNull(Type type) => !type.IsValueType;
+
+    private static bool UsesReferenceCache(Type sourceType, Type destinationType) =>
+        CanBeNull(sourceType) && CanBeNull(destinationType);
 
     private static Expression ConvertOrMap(Expression source, Type targetType, ParameterExpression ctxParam, MapperRegistry registry)
     {
