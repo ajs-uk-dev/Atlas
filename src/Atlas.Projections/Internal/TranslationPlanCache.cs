@@ -6,15 +6,14 @@ using Atlas.Internal;
 namespace Atlas.Projections.Internal;
 
 /// <summary>
-/// Per-<see cref="MapperConfiguration"/> cache of translated lambdas. Keyed on
-/// <c>(TypePair, lambda-reference-identity)</c> using <see cref="RuntimeHelpers.GetHashCode"/>
-/// — catches the realistic hot path of <c>static readonly Expression&lt;&gt;</c> lambdas
-/// reused across call sites; freshly-constructed lambdas miss the cache (and translate once
-/// each). See design §4.3 / §6.4.
+/// Per-<see cref="MapperConfiguration"/> cache of translated lambdas. Keyed weakly on the
+/// destination lambda's reference identity, then on the <see cref="TypePair"/>: lambdas held in
+/// <c>static readonly Expression&lt;&gt;</c> fields keep hitting the cache, while inline lambdas
+/// and the variables they capture stay collectable. See design §4.3 / §6.4.
 /// </summary>
 internal sealed class TranslationPlanCache
 {
-    private readonly ConcurrentDictionary<CacheKey, LambdaExpression> _cache = new();
+    private readonly ConditionalWeakTable<LambdaExpression, ConcurrentDictionary<TypePair, LambdaExpression>> _cache = new();
 
     public LambdaExpression GetOrTranslate(
         TypePair pair,
@@ -24,17 +23,8 @@ internal sealed class TranslationPlanCache
         ArgumentNullException.ThrowIfNull(destLambda);
         ArgumentNullException.ThrowIfNull(factory);
 
-        var key = new CacheKey(pair, destLambda);
-        return _cache.GetOrAdd(key, _ => factory());
-    }
-
-    private readonly record struct CacheKey(TypePair Pair, LambdaExpression Lambda)
-    {
-        public bool Equals(CacheKey other) =>
-            Pair.Equals(other.Pair) && ReferenceEquals(Lambda, other.Lambda);
-
-        public override int GetHashCode() =>
-            HashCode.Combine(Pair, RuntimeHelpers.GetHashCode(Lambda));
+        var perLambda = _cache.GetOrCreateValue(destLambda);
+        return perLambda.GetOrAdd(pair, _ => factory());
     }
 }
 
