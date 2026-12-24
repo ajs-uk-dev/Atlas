@@ -794,11 +794,19 @@ internal static class DynamicPlanBuilder
 
         Expression current = sourceExpr;
         foreach (var transformer in transformers)
-        {
-            var paramSubst = new DynamicParameterReplacer(transformer.Parameters[0], current);
-            current = paramSubst.Visit(transformer.Body)!;
-        }
+            current = ApplyTransformer(transformer, current);
         return current;
+    }
+
+    private static Expression ApplyTransformer(LambdaExpression transformer, Expression input)
+    {
+        var parameter = transformer.Parameters[0];
+        if (input is ParameterExpression or ConstantExpression)
+            return new DynamicParameterReplacer(parameter, input).Visit(transformer.Body)!;
+
+        var local = Expression.Variable(parameter.Type, parameter.Name);
+        var body = new DynamicParameterReplacer(parameter, local).Visit(transformer.Body)!;
+        return Expression.Block(body.Type, new[] { local }, Expression.Assign(local, input), body);
     }
 
     private sealed class DynamicParameterReplacer(ParameterExpression from, Expression to) : ExpressionVisitor
