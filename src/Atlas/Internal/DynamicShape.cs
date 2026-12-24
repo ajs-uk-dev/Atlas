@@ -1,5 +1,6 @@
 using System.Collections.Generic;
 using System.Dynamic;
+using System.Numerics;
 using System.Reflection;
 
 namespace Atlas.Internal;
@@ -65,30 +66,58 @@ internal static class DynamicShape
         return null;
     }
 
+    private static readonly HashSet<Type> _scalarTypes =
+    [
+        typeof(string),
+        typeof(decimal),
+        typeof(Guid),
+        typeof(DateTime),
+        typeof(DateTimeOffset),
+        typeof(DateOnly),
+        typeof(TimeOnly),
+        typeof(TimeSpan),
+        typeof(Half),
+        typeof(Int128),
+        typeof(UInt128),
+        typeof(BigInteger),
+        typeof(byte[]),
+    ];
+
     /// <summary>
-    /// Returns true for POCO-like types: non-primitive, non-scalar, non-enum, non-dynamic,
-    /// and non-collection. Used by <see cref="DynamicPlanBuilder"/> (codegen classification)
+    /// True for types stored in a dynamic shape as they are: primitives, string, decimal and the
+    /// well-known scalar structs (Guid, date and time types, Half, Int128, UInt128, BigInteger) and byte[].
+    /// Enums are not scalars here; they are stored as their underlying number. The same rule drives
+    /// both directions: a scalar is never treated as a nested POCO when reading, and is never
+    /// recursed into when writing.
+    /// </summary>
+    internal static bool IsScalar(Type t) => t.IsPrimitive || _scalarTypes.Contains(t);
+
+    /// <summary>
+    /// Returns true for POCO-like types: not a scalar, not an enum, not object, not dynamic and
+    /// not a collection. A <see cref="Nullable{T}"/> is classified by its underlying type.
+    /// Used by <see cref="DynamicPlanBuilder"/> (codegen classification)
     /// and <see cref="MappingInvoker"/> (runtime recursive dict→POCO dispatch).
     /// </summary>
     internal static bool IsPocoLike(Type t)
-        => !t.IsPrimitive
-        && t != typeof(string)
-        && t != typeof(object)
-        && t != typeof(Guid)
-        && t != typeof(DateTime)
-        && t != typeof(DateTimeOffset)
-        && t != typeof(TimeSpan)
-        && t != typeof(decimal)
-        && !t.IsEnum
-        && !t.IsArray
-        && !IsDynamicShape(t)
-        && !(t.IsGenericType && (
-               t.GetGenericTypeDefinition() == typeof(List<>)
-            || t.GetGenericTypeDefinition() == typeof(IEnumerable<>)
-            || t.GetGenericTypeDefinition() == typeof(ICollection<>)
-            || t.GetGenericTypeDefinition() == typeof(IList<>)
-            || t.GetGenericTypeDefinition() == typeof(IReadOnlyList<>)
-            || t.GetGenericTypeDefinition() == typeof(IReadOnlyCollection<>)));
+    {
+        var underlying = Nullable.GetUnderlyingType(t) ?? t;
+        return !IsScalar(underlying)
+            && underlying != typeof(object)
+            && !underlying.IsEnum
+            && !t.IsArray
+            && !IsDynamicShape(t)
+            && !(t.IsGenericType && _collectionDefinitions.Contains(t.GetGenericTypeDefinition()));
+    }
+
+    private static readonly HashSet<Type> _collectionDefinitions =
+    [
+        typeof(List<>),
+        typeof(IEnumerable<>),
+        typeof(ICollection<>),
+        typeof(IList<>),
+        typeof(IReadOnlyList<>),
+        typeof(IReadOnlyCollection<>),
+    ];
 
     /// <summary>
     /// Materializes a dynamic TypeMap on demand. Called by MapperRegistry.GetTypeMap when the
@@ -147,7 +176,7 @@ internal static class DynamicShape
 
         foreach (var prop in pocoType.GetProperties(BindingFlags.Public | BindingFlags.Instance))
         {
-            if (!prop.CanWrite) continue;
+            if (prop.SetMethod is not { IsPublic: true }) continue;
             if (prop.GetIndexParameters().Length > 0) continue;
             tm.PropertyMaps.Add(PropertyMap.ForDictKey(prop, prop.Name));
         }
@@ -171,7 +200,7 @@ internal static class DynamicShape
 
         foreach (var prop in pocoType.GetProperties(BindingFlags.Public | BindingFlags.Instance))
         {
-            if (!prop.CanRead) continue;
+            if (prop.GetMethod is not { IsPublic: true }) continue;
             if (prop.GetIndexParameters().Length > 0) continue;
             tm.PropertyMaps.Add(PropertyMap.ForPocoSource(prop, prop.Name));
         }
