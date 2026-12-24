@@ -21,27 +21,8 @@ internal static class InheritanceMerger
     {
         foreach (var basePm in baseTm.PropertyMaps)
         {
-            if (!basePm.IsExplicit) continue;
-
-            var derivedPm = FindDerivedBinding(basePm, derivedTm);
-
-            if (derivedPm is null)
-            {
-                // Base member not yet on derived. Copy if the derived destination has the property.
-                var clone = CreateDerivedBinding(basePm, derivedTm.DestinationType);
-                if (clone is null) continue;
-
-                CopyConfig(basePm, clone);
-                clone.IsExplicit = true;
-                derivedTm.PropertyMaps.Add(clone);
-            }
-            else if (!derivedPm.IsExplicit)
-            {
-                // Derived has a convention-resolved binding. Base's explicit choice wins.
-                CopyConfig(basePm, derivedPm);
-                derivedPm.IsExplicit = true;
-            }
-            // else: derived is explicit — keep it as-is.
+            if (basePm.IsExplicit)
+                MergeBinding(basePm, derivedTm);
         }
 
         // TypeMap-level flag merge (OR semantics: once set, stays set).
@@ -52,12 +33,54 @@ internal static class InheritanceMerger
             MergeHooks(baseTm, derivedTm);
     }
 
-    private static PropertyMap? FindDerivedBinding(PropertyMap basePm, TypeMap derivedTm) =>
-        basePm.DestinationCtorParameter is null
-            ? derivedTm.PropertyMaps.FirstOrDefault(p => p.Name == basePm.Name)
-            : derivedTm.PropertyMaps.FirstOrDefault(p =>
+    private static void MergeBinding(PropertyMap basePm, TypeMap derivedTm)
+    {
+        if (basePm.DestinationPath is { Count: > 1 } path && DerivedOverridesPath(derivedTm, path))
+            return;
+
+        var derivedPm = FindDerivedBinding(basePm, derivedTm);
+        if (derivedPm is null)
+        {
+            var clone = CreateDerivedBinding(basePm, derivedTm.DestinationType);
+            if (clone is null) return;
+
+            CopyConfig(basePm, clone);
+            clone.IsExplicit = true;
+            derivedTm.PropertyMaps.Add(clone);
+            return;
+        }
+
+        if (derivedPm.IsExplicit) return;
+        CopyConfig(basePm, derivedPm);
+        derivedPm.IsExplicit = true;
+    }
+
+    private static bool DerivedOverridesPath(TypeMap derivedTm, IReadOnlyList<PropertyInfo> basePath)
+    {
+        foreach (var pm in derivedTm.PropertyMaps)
+        {
+            if (!pm.IsExplicit || pm.DestinationCtorParameter is not null) continue;
+            var names = pm.DestinationPath is { } path ? path.Select(p => p.Name).ToArray() : [pm.Name];
+            var shared = Math.Min(names.Length, basePath.Count);
+            if (names.Take(shared).SequenceEqual(basePath.Take(shared).Select(p => p.Name)))
+                return true;
+        }
+        return false;
+    }
+
+    private static PropertyMap? FindDerivedBinding(PropertyMap basePm, TypeMap derivedTm)
+    {
+        if (basePm.DestinationCtorParameter is null)
+            return derivedTm.PropertyMaps.FirstOrDefault(p => p.Name == basePm.Name);
+
+        if (FindPlanConstructorParameter(derivedTm.DestinationType, basePm.Name) is not null)
+            return derivedTm.PropertyMaps.FirstOrDefault(p =>
                 p.DestinationCtorParameter is not null
                 && string.Equals(p.Name, basePm.Name, StringComparison.OrdinalIgnoreCase));
+
+        var property = FindWritableProperty(derivedTm.DestinationType, basePm.Name);
+        return property is null ? null : derivedTm.PropertyMaps.FirstOrDefault(p => p.Name == property.Name);
+    }
 
     private static PropertyMap? CreateDerivedBinding(PropertyMap basePm, Type derivedDestination)
     {
@@ -72,10 +95,23 @@ internal static class InheritanceMerger
 
     private static PropertyMap? CreateConstructorBinding(string parameterName, Type derivedDestination)
     {
-        var parameter = derivedDestination.GetConstructors()
-            .SelectMany(c => c.GetParameters())
+        var parameter = FindPlanConstructorParameter(derivedDestination, parameterName);
+        if (parameter is not null)
+            return PropertyMap.ForCtorParam(parameter);
+
+        var property = FindWritableProperty(derivedDestination, parameterName);
+        return property is null ? null : PropertyMap.ForProperty(property);
+    }
+
+    private static ParameterInfo? FindPlanConstructorParameter(Type destination, string parameterName) =>
+        ConfigurationValidator.SelectConstructorUsedByPlan(destination)?.GetParameters()
             .FirstOrDefault(p => string.Equals(p.Name, parameterName, StringComparison.OrdinalIgnoreCase));
-        return parameter is null ? null : PropertyMap.ForCtorParam(parameter);
+
+    private static PropertyInfo? FindWritableProperty(Type destination, string name)
+    {
+        var property = destination.GetProperty(name)
+            ?? destination.GetProperty(name, BindingFlags.Public | BindingFlags.Instance | BindingFlags.IgnoreCase);
+        return property?.SetMethod is { IsPublic: true } ? property : null;
     }
 
     private static PropertyMap? CreatePathBinding(IReadOnlyList<PropertyInfo> basePath, Type derivedDestination)
@@ -148,10 +184,10 @@ internal static class InheritanceMerger
             foreach (var derivedPair in tm.IncludedDerived)
             {
                 if (!pairIndex.TryGetValue(derivedPair, out var derivedTm)) continue;
-                var hooksArriveViaSibling = IsReachableThroughSibling(tm, derivedTm, pairIndex);
-                MergeBaseConfig(tm, derivedTm, mergeHooks: !hooksArriveViaSibling);
+                MergeBaseConfig(tm, derivedTm, mergeHooks: false);
             }
         }
+        InheritHooks(sorted, pairIndex);
 
         // Phase 3: sort each IncludedDerived list most-derived-first.
         foreach (var tm in typeMaps)
@@ -161,39 +197,35 @@ internal static class InheritanceMerger
     }
 
     /// <summary>
-    /// True when <paramref name="derivedTm"/> is also included by another map that itself derives
-    /// from <paramref name="baseTm"/>; that map has already received the base hooks, so passing
-    /// them on again would run them twice.
+    /// Gives every derived map the hooks of all its ancestors, each hook object once however many
+    /// include paths lead to the map: base-first for BeforeHooks, nearest-first for AfterHooks.
     /// </summary>
-    private static bool IsReachableThroughSibling(
-        TypeMap baseTm,
-        TypeMap derivedTm,
+    private static void InheritHooks(
+        IReadOnlyList<TypeMap> sortedMaps,
         IReadOnlyDictionary<TypePair, TypeMap> pairIndex)
     {
-        foreach (var includedPair in baseTm.IncludedDerived)
+        var basesByDerived = new Dictionary<TypeMap, List<TypeMap>>();
+        foreach (var baseTm in sortedMaps)
         {
-            if (includedPair == derivedTm.Pair) continue;
-            if (!pairIndex.TryGetValue(includedPair, out var sibling)) continue;
-            if (Includes(sibling, derivedTm, pairIndex, new HashSet<TypeMap>())) return true;
+            foreach (var derivedPair in baseTm.IncludedDerived)
+            {
+                if (!pairIndex.TryGetValue(derivedPair, out var derivedTm)) continue;
+                if (!basesByDerived.TryGetValue(derivedTm, out var bases))
+                    basesByDerived[derivedTm] = bases = new List<TypeMap>();
+                bases.Add(baseTm);
+            }
         }
-        return false;
+
+        foreach (var derivedTm in sortedMaps)
+        {
+            if (!basesByDerived.TryGetValue(derivedTm, out var bases)) continue;
+            derivedTm.BeforeHooks.InsertRange(0, DistinctHooks(bases.SelectMany(b => b.BeforeHooks)));
+            derivedTm.AfterHooks.AddRange(DistinctHooks(Enumerable.Reverse(bases).SelectMany(b => b.AfterHooks)));
+        }
     }
 
-    private static bool Includes(
-        TypeMap ancestor,
-        TypeMap target,
-        IReadOnlyDictionary<TypePair, TypeMap> pairIndex,
-        HashSet<TypeMap> visited)
-    {
-        if (!visited.Add(ancestor)) return false;
-        foreach (var childPair in ancestor.IncludedDerived)
-        {
-            if (childPair == target.Pair) return true;
-            if (pairIndex.TryGetValue(childPair, out var child) && Includes(child, target, pairIndex, visited))
-                return true;
-        }
-        return false;
-    }
+    private static List<HookEntry> DistinctHooks(IEnumerable<HookEntry> hooks) =>
+        hooks.Distinct<HookEntry>(ReferenceEqualityComparer.Instance).ToList();
 
     /// <summary>
     /// Returns typeMaps in an order where every base TypeMap appears before its derived TypeMaps.
@@ -247,16 +279,17 @@ internal static class InheritanceMerger
     private static void SortMostDerivedFirst(List<TypePair> includedDerived)
     {
         if (includedDerived.Count < 2) return;
-        var ordered = includedDerived.OrderByDescending(pair => InheritanceDepth(pair.Source)).ToList();
+        var remaining = new List<TypePair>(includedDerived);
         includedDerived.Clear();
-        includedDerived.AddRange(ordered);
+        while (remaining.Count > 0)
+        {
+            var next = remaining.FindIndex(pair => !remaining.Any(other => IsMoreDerived(other, pair)));
+            if (next < 0) next = 0;
+            includedDerived.Add(remaining[next]);
+            remaining.RemoveAt(next);
+        }
     }
 
-    private static int InheritanceDepth(Type type)
-    {
-        var depth = type.GetInterfaces().Length;
-        for (var baseType = type.BaseType; baseType is not null; baseType = baseType.BaseType)
-            depth++;
-        return depth;
-    }
+    private static bool IsMoreDerived(TypePair candidate, TypePair other) =>
+        candidate.Source != other.Source && other.Source.IsAssignableFrom(candidate.Source);
 }

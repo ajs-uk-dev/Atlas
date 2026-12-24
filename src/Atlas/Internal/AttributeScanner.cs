@@ -190,20 +190,62 @@ internal static class AttributeScanner
         {
             var memberConfigType = typeof(Atlas.Configuration.IMemberConfigurationExpression<,,>)
                 .MakeGenericType(srcType, dstType, prop.PropertyType);
-            var operations = BuildMemberOperations(prop, srcType, dstType, memberConfigType, conventions, errors);
-            if (operations.Count == 0)
-                continue;
+            var target = new MemberTarget(mappingExpression, forMemberOpen, srcType, dstType, prop, memberConfigType);
 
-            var dstParam = Expression.Parameter(dstType, "d");
-            var funcType = typeof(Func<,>).MakeGenericType(dstType, prop.PropertyType);
-            var selector = Expression.Lambda(funcType, Expression.Property(dstParam, prop), dstParam);
+            if (NeedsConventionResolvedSource(prop, srcType))
+            {
+                DeferNullSubstitute(cfg, target);
+                continue;
+            }
+
+            var operations = BuildMemberOperations(prop, srcType, dstType, memberConfigType, conventions, errors);
+            if (operations.Count > 0)
+                target.ApplyOperations(operations);
+        }
+    }
+
+    private sealed record MemberTarget(
+        object MappingExpression,
+        MethodInfo ForMemberOpen,
+        Type SourceType,
+        Type DestinationType,
+        PropertyInfo Property,
+        Type MemberConfigType)
+    {
+        public void ApplyOperations(List<Action<object>> operations)
+        {
+            var dstParam = Expression.Parameter(DestinationType, "d");
+            var funcType = typeof(Func<,>).MakeGenericType(DestinationType, Property.PropertyType);
+            var selector = Expression.Lambda(funcType, Expression.Property(dstParam, Property), dstParam);
             var optionsCallback = CreateCallbackMethod
-                .MakeGenericMethod(srcType, dstType, prop.PropertyType)
+                .MakeGenericMethod(SourceType, DestinationType, Property.PropertyType)
                 .Invoke(null, [operations])!;
 
-            var forMemberClosed = forMemberOpen.MakeGenericMethod(prop.PropertyType);
-            InvokeAndUnwrap(forMemberClosed, mappingExpression, [selector, optionsCallback]);
+            var forMemberClosed = ForMemberOpen.MakeGenericMethod(Property.PropertyType);
+            InvokeAndUnwrap(forMemberClosed, MappingExpression, [selector, optionsCallback]);
         }
+    }
+
+    private static bool NeedsConventionResolvedSource(PropertyInfo prop, Type srcType) =>
+        prop.GetCustomAttribute<DefaultWhenNullAttribute>(inherit: false) is not null
+        && prop.GetCustomAttribute<SkipAttribute>(inherit: false) is null
+        && prop.GetCustomAttribute<FromAttribute>(inherit: false) is null
+        && BuildExactNameSourceExpression(srcType, prop) is null;
+
+    private static void DeferNullSubstitute(MapperConfigurationExpression cfg, MemberTarget target)
+    {
+        var attribute = target.Property.GetCustomAttribute<DefaultWhenNullAttribute>(inherit: false)!;
+        cfg.AddDeferredBinding((configurationOptions, errors) =>
+        {
+            var profile = cfg.TryGetTypeMap(new TypePair(target.SourceType, target.DestinationType))?.OriginatingProfile;
+            var request = new NullSubstituteRequest(
+                attribute, target.Property, target.SourceType, target.DestinationType, target.MemberConfigType,
+                ConventionEngine.ApplyProfile(configurationOptions, profile));
+            var operations = new List<Action<object>>();
+            AddNullSubstituteOperations(request, null, operations, errors);
+            if (operations.Count > 0)
+                target.ApplyOperations(operations);
+        });
     }
 
     private static Action<Atlas.Configuration.IMemberConfigurationExpression<TSrc, TDst, TMember>>
@@ -347,7 +389,7 @@ internal static class AttributeScanner
         foreach (var member in members)
         {
             var access = Expression.Property(current, member);
-            current = current.Type.IsClass && current != srcParam
+            current = !current.Type.IsValueType && current != srcParam
                 ? Expression.Condition(
                     Expression.ReferenceEqual(current, Expression.Constant(null, current.Type)),
                     Expression.Default(access.Type),

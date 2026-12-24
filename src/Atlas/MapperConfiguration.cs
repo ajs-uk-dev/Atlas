@@ -50,6 +50,8 @@ public sealed class MapperConfiguration
             expression.DestinationMemberNamingConvention,
             expression.CaseSensitive);
 
+        expression.ResolveDeferredBindings(_conventionOptions);
+
         _enumValidationEnabled = expression.EnumValidationEnabled;
         _openGenericMaps = expression.GetOpenGenericMaps().ToList();
         _globalTransformers = expression.ValueTransformers;

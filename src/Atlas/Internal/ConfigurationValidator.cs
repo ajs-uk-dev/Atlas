@@ -139,7 +139,7 @@ internal static class ConfigurationValidator
         }
     }
 
-    private static ConstructorInfo? SelectConstructorUsedByPlan(Type destinationType)
+    internal static ConstructorInfo? SelectConstructorUsedByPlan(Type destinationType)
     {
         if (destinationType.GetConstructor(Type.EmptyTypes) is { IsPublic: true }) return null;
         return destinationType.GetConstructors(BindingFlags.Public | BindingFlags.Instance)

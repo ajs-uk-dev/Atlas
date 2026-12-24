@@ -26,7 +26,7 @@ public class InheritanceFindingsTests
     }
 
     [Fact]
-    public void DispatchOrder_DerivedBeforeBases_UnrelatedKeepRegistrationOrder()
+    public void DispatchOrder_OnlyDerivedBeforeBaseIsConstrained_RestKeepsRegistrationOrder()
     {
         var config = new MapperConfiguration(c =>
         {
@@ -44,8 +44,25 @@ public class InheritanceFindingsTests
         var root = config.Internal_Registry.GetTypeMap(new TypePair(typeof(IfRoot), typeof(IfRootDto)))!;
 
         Assert.Equal(
-            [typeof(IfZeta), typeof(IfZz), typeof(IfMid), typeof(IfAlpha)],
+            [typeof(IfZz), typeof(IfMid), typeof(IfZeta), typeof(IfAlpha)],
             root.IncludedDerived.Select(p => p.Source).ToArray());
+    }
+
+    [Fact]
+    public void DispatchOrder_ObjectImplementingTwoUnrelatedInterfaces_MapsToFirstRegistered()
+    {
+        var mapper = new MapperConfiguration(c =>
+        {
+            c.CreateMap<object, IfIfaceDto>()
+                .Include<IIfShallow, IfShallowDto>()
+                .Include<IIfDeep, IfDeepDto>();
+            c.CreateMap<IIfShallow, IfShallowDto>();
+            c.CreateMap<IIfDeep, IfDeepDto>();
+        }).CreateMapper();
+
+        var dto = mapper.Map<object, IfIfaceDto>(new IfBothInterfaces());
+
+        Assert.IsType<IfShallowDto>(dto);
     }
 
     [Fact]
@@ -151,6 +168,141 @@ public class InheritanceFindingsTests
 
         Assert.Equal("o", dto.Inner.Label);
     }
+
+    [Fact]
+    public void ForPath_Inherited_DoesNotOverrideDerivedMemberMapFromOnTopMember()
+    {
+        var mapper = new MapperConfiguration(c =>
+        {
+            c.CreateMap<IfOvSrc, IfOvDto>()
+                .ForPath(d => d.Inner!.Label, o => o.MapFrom(s => "base"))
+                .Include<IfOvDerivedSrc, IfOvDerivedDto>();
+            c.CreateMap<IfOvDerivedSrc, IfOvDerivedDto>()
+                .ForMember(d => d.Inner, o => o.MapFrom(s => s.Own));
+        }).CreateMapper();
+        var source = new IfOvDerivedSrc { Own = new IfPathInner { Label = "own" } };
+
+        var dto = mapper.Map<IfOvDerivedSrc, IfOvDerivedDto>(source);
+
+        Assert.Same(source.Own, dto.Inner);
+        Assert.Equal("own", source.Own.Label);
+    }
+
+    [Fact]
+    public void ForPath_Inherited_DoesNotOverrideDerivedIgnoreOnTopMember()
+    {
+        var mapper = new MapperConfiguration(c =>
+        {
+            c.CreateMap<IfOvSrc, IfOvDto>()
+                .ForPath(d => d.Inner!.Label, o => o.MapFrom(s => "base"))
+                .Include<IfOvDerivedSrc, IfOvDerivedDto>();
+            c.CreateMap<IfOvDerivedSrc, IfOvDerivedDto>()
+                .ForMember(d => d.Inner, o => o.Ignore());
+        }).CreateMapper();
+
+        var dto = mapper.Map<IfOvDerivedSrc, IfOvDerivedDto>(new IfOvDerivedSrc());
+
+        Assert.Null(dto.Inner);
+    }
+
+    [Fact]
+    public void ForPath_Inherited_DoesNotOverrideDerivedLongerPathUnderIt()
+    {
+        var mapper = new MapperConfiguration(c =>
+        {
+            c.CreateMap<IfOvSrc, IfDeepPathDto>()
+                .ForPath(d => d.Inner!.Leaf, o => o.MapFrom(s => new IfDeepLeaf { Name = "base" }))
+                .Include<IfOvDerivedSrc, IfDeepPathDerivedDto>();
+            c.CreateMap<IfOvDerivedSrc, IfDeepPathDerivedDto>()
+                .ForPath(d => d.Inner!.Leaf!.Name, o => o.MapFrom(s => s.Title));
+        }).CreateMapper();
+
+        var dto = mapper.Map<IfOvDerivedSrc, IfDeepPathDerivedDto>(new IfOvDerivedSrc { Title = "own" });
+
+        Assert.Equal("own", dto.Inner!.Leaf!.Name);
+    }
+
+    [Fact]
+    public void ForPath_Inherited_ConventionResolvedDerivedBindingDoesNotBlock()
+    {
+        var mapper = new MapperConfiguration(c =>
+        {
+            c.CreateMap<IfOvSrc, IfOvDto>()
+                .ForPath(d => d.Inner!.Label, o => o.MapFrom(s => "base"))
+                .Include<IfOvDerivedSrc, IfOvDerivedDto>();
+            c.CreateMap<IfOvDerivedSrc, IfOvDerivedDto>();
+        }).CreateMapper();
+
+        var dto = mapper.Map<IfOvDerivedSrc, IfOvDerivedDto>(new IfOvDerivedSrc());
+
+        Assert.Equal("base", dto.Inner!.Label);
+    }
+
+    [Fact]
+    public void CtorParam_DerivedWithoutThatParameter_FallsBackToProperty()
+    {
+        var mapper = new MapperConfiguration(c =>
+        {
+            c.CreateMap<IfRecSrc, IfRecBase>()
+                .ForCtorParam("Name", o => o.MapFrom(s => "base:" + s.Name))
+                .Include<IfRecDerivedSrc, IfRecDerived>();
+            c.CreateMap<IfRecDerivedSrc, IfRecDerived>();
+        }).CreateMapper();
+
+        var dto = mapper.Map<IfRecDerivedSrc, IfRecDerived>(new IfRecDerivedSrc { Name = "n" });
+
+        Assert.Equal("base:n", dto.Name);
+    }
+
+    [Fact]
+    public void CtorParam_ParameterOnlyOnUnusedConstructor_FallsBackToProperty()
+    {
+        var mapper = new MapperConfiguration(c =>
+        {
+            c.CreateMap<IfRecSrc, IfPlanBaseDto>()
+                .ForCtorParam("name", o => o.MapFrom(s => "base:" + s.Name))
+                .Include<IfRecDerivedSrc, IfPlanDerivedDto>();
+            c.CreateMap<IfRecDerivedSrc, IfPlanDerivedDto>();
+        }).CreateMapper();
+
+        var dto = mapper.Map<IfRecDerivedSrc, IfPlanDerivedDto>(new IfRecDerivedSrc { Name = "n" });
+
+        Assert.Equal("base:n", dto.Name);
+    }
+
+    [Fact]
+    public void Hooks_TrueDiamond_BaseHookRunsOnce()
+    {
+        var mapper = new MapperConfiguration(c =>
+        {
+            c.CreateMap<IfDiaSrc, IfDiaBaseDto>()
+                .Include<IfDiaDerivedSrc, IfDiaBaseDto>()
+                .Include<IfDiaSrc, IfDiaDerivedDto>()
+                .BeforeMap((s, d) => d.Log.Add("root"));
+            c.CreateMap<IfDiaDerivedSrc, IfDiaBaseDto>().Include<IfDiaDerivedSrc, IfDiaDerivedDto>();
+            c.CreateMap<IfDiaSrc, IfDiaDerivedDto>().Include<IfDiaDerivedSrc, IfDiaDerivedDto>();
+            c.CreateMap<IfDiaDerivedSrc, IfDiaDerivedDto>();
+        }).CreateMapper();
+
+        var dto = mapper.Map<IfDiaDerivedSrc, IfDiaDerivedDto>(new IfDiaDerivedSrc());
+
+        Assert.Equal(["root"], dto.Log);
+    }
+
+    [Fact]
+    public void Hooks_RegisteredTwiceOnPurpose_RunTwice()
+    {
+        Action<IfHookA, IfHookADto> hook = (s, d) => d.Log.Add("twice");
+        var mapper = new MapperConfiguration(c =>
+        {
+            c.CreateMap<IfHookA, IfHookADto>().Include<IfHookB, IfHookBDto>().BeforeMap(hook).BeforeMap(hook);
+            c.CreateMap<IfHookB, IfHookBDto>();
+        }).CreateMapper();
+
+        var dto = mapper.Map<IfHookB, IfHookBDto>(new IfHookB());
+
+        Assert.Equal(["twice", "twice"], dto.Log);
+    }
 }
 
 public class IfRoot { }
@@ -188,3 +340,40 @@ public class IfPathBase { public string Title { get; set; } = ""; public string 
 public class IfPathDerived : IfPathBase { }
 public class IfPathBaseDto { public IfPathInner Inner { get; set; } = new(); }
 public class IfPathDerivedDto : IfPathBaseDto { }
+
+public class IfOvSrc { public string Title { get; set; } = ""; }
+public class IfOvDerivedSrc : IfOvSrc { public IfPathInner Own { get; set; } = new(); }
+public class IfOvDto { public IfPathInner? Inner { get; set; } }
+public class IfOvDerivedDto : IfOvDto { }
+public class IfDeepLeaf { public string Name { get; set; } = ""; }
+public class IfDeepInner { public IfDeepLeaf? Leaf { get; set; } }
+public class IfDeepPathDto { public IfDeepInner? Inner { get; set; } }
+public class IfDeepPathDerivedDto : IfDeepPathDto { }
+
+public record IfRecBase(string Name);
+public record IfRecDerived() : IfRecBase("");
+public class IfRecSrc { public string Name { get; set; } = ""; }
+public class IfRecDerivedSrc : IfRecSrc { }
+public class IfPlanBaseDto
+{
+    public IfPlanBaseDto(string name) { Name = name; }
+    public string Name { get; set; }
+}
+public class IfPlanDerivedDto : IfPlanBaseDto
+{
+    public IfPlanDerivedDto() : base("") { }
+    public IfPlanDerivedDto(string name) : base(name) { }
+}
+
+public class IfDiaSrc { }
+public class IfDiaDerivedSrc : IfDiaSrc { }
+public class IfDiaBaseDto { public List<string> Log { get; } = new(); }
+public class IfDiaDerivedDto : IfDiaBaseDto { }
+
+public interface IIfShallow { }
+public interface IIfBase { }
+public interface IIfDeep : IIfBase { }
+public class IfBothInterfaces : IIfShallow, IIfDeep { }
+public class IfIfaceDto { }
+public class IfShallowDto : IfIfaceDto { }
+public class IfDeepDto : IfIfaceDto { }
