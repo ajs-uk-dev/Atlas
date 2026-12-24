@@ -53,8 +53,9 @@ internal static class ProjectionPlanBuilder
                 }
                 else
                 {
-                    sourceExpr = BuildBinding(srcExpr, pm, depth, p.ParameterType, registry, maxDepth)
+                    sourceExpr = BuildBinding(srcExpr, pm, depth, p.ParameterType, registry, maxDepth, out var beyondMaxDepth)
                         ?? Expression.Default(p.ParameterType);
+                    if (beyondMaxDepth) return sourceExpr;
                 }
                 var transformed = WrapProjectionWithTransformers(sourceExpr, p.ParameterType, tm);
 
@@ -77,12 +78,16 @@ internal static class ProjectionPlanBuilder
             if (pm.Ignored) continue;
             if (pm.DestinationProperty is null) continue;
             if (!ProjectionCompatibility.IsBindingProjectable(pm, out _)) continue;
-            var binding = BuildBinding(srcExpr, pm, depth, pm.DestinationProperty.PropertyType, registry, maxDepth);
+            var binding = BuildBinding(
+                srcExpr, pm, depth, pm.DestinationProperty.PropertyType, registry, maxDepth, out var beyondMaxDepth);
             if (binding is null) continue;
 
-            binding = WrapProjectionWithTransformers(binding, pm.DestinationProperty.PropertyType, tm);
-            binding = WrapProjectionWithConditions(
-                binding, pm, srcExpr, pm.DestinationProperty.PropertyType);
+            if (!beyondMaxDepth)
+            {
+                binding = WrapProjectionWithTransformers(binding, pm.DestinationProperty.PropertyType, tm);
+                binding = WrapProjectionWithConditions(
+                    binding, pm, srcExpr, pm.DestinationProperty.PropertyType);
+            }
 
             bindings.Add(Expression.Bind(pm.DestinationProperty, binding));
         }
@@ -98,8 +103,10 @@ internal static class ProjectionPlanBuilder
         int depth,
         Type targetType,
         MapperRegistry registry,
-        int maxDepth)
+        int maxDepth,
+        out bool beyondMaxDepth)
     {
+        beyondMaxDepth = false;
         if (pm.HasConstant)
             return Expression.Constant(pm.ConstantValue, targetType);
 
@@ -123,10 +130,12 @@ internal static class ProjectionPlanBuilder
         // NEW: apply NullSubstitute BEFORE ConvertOrInline.
         resolved = ApplyProjectionNullSubstitute(resolved, pm);
 
-        return ConvertOrInline(resolved, targetType, depth, registry, maxDepth);
+        var converted = ConvertOrInline(resolved, targetType, depth, registry, maxDepth);
+        beyondMaxDepth = converted is null;
+        return converted ?? Expression.Default(targetType);
     }
 
-    private static Expression ConvertOrInline(
+    private static Expression? ConvertOrInline(
         Expression source,
         Type targetType,
         int depth,
@@ -186,7 +195,7 @@ internal static class ProjectionPlanBuilder
         return inlined;
     }
 
-    private static Expression BuildCollectionProjection(
+    private static Expression? BuildCollectionProjection(
         Expression sourceExpr,
         Type targetType,
         int depth,
@@ -198,6 +207,7 @@ internal static class ProjectionPlanBuilder
         var dstElem = GetEnumerableElementType(targetType)!;
 
         var selector = BuildElementSelector(srcElem, dstElem, depth, registry, maxDepth);
+        if (selector is null) return null;
 
         var selectCall = Expression.Call(
             typeof(Enumerable),
@@ -209,7 +219,7 @@ internal static class ProjectionPlanBuilder
         return ProjectedCollection.Finish(selectCall, targetType, dstElem);
     }
 
-    private static LambdaExpression BuildElementSelector(
+    private static LambdaExpression? BuildElementSelector(
         Type srcElem,
         Type dstElem,
         int depth,
@@ -220,10 +230,16 @@ internal static class ProjectionPlanBuilder
         var elementMap = registry.GetTypeMap(new TypePair(srcElem, dstElem));
         if (elementMap is not null && EnumMapProjection.IsEnumMap(elementMap))
             return Expression.Lambda(EnumMapProjection.Build(elementMap, itemParam), itemParam);
+        var elementDepth = depth + 1;
         if (elementMap is not null)
-            return Expression.Lambda(BuildBody(elementMap, itemParam, depth + 1, registry, maxDepth), itemParam);
+        {
+            return elementDepth >= maxDepth
+                ? null
+                : Expression.Lambda(BuildBody(elementMap, itemParam, elementDepth, registry, maxDepth), itemParam);
+        }
 
-        return Expression.Lambda(ConvertOrInline(itemParam, dstElem, depth + 1, registry, maxDepth), itemParam);
+        var converted = ConvertOrInline(itemParam, dstElem, elementDepth, registry, maxDepth);
+        return converted is null ? null : Expression.Lambda(converted, itemParam);
     }
 
     private static Expression BuildNullSafePath(Expression source, IReadOnlyList<PropertyInfo> path)

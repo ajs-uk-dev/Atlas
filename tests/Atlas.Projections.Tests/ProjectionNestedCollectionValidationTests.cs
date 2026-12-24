@@ -48,14 +48,14 @@ public class ProjectionNestedCollectionValidationTests
     }
 
     [Fact]
-    public void ProjectTo_UnsupportedCollectionBelowTheValidatedDepth_StillFailsWithAProjectionException()
+    public void ProjectTo_UnsupportedCollectionBelowMaxDepth_IsNeitherValidatedNorBuilt()
     {
         var cfg = Configure<Numbers, NumbersInUnsupportedCollection>();
+        var rows = new[] { new Outer<Numbers> { Items = [new Middle<Numbers> { Items = [new Numbers { Values = [7] }] }] } }.AsQueryable();
 
-        var ex = Assert.Throws<AtlasProjectionException>(
-            () => NoRows<Numbers>().ProjectTo<Outer<NumbersInUnsupportedCollection>>(cfg, maxDepth: TwoLevels));
+        var projected = rows.ProjectTo<Outer<NumbersInUnsupportedCollection>>(cfg, maxDepth: TwoLevels).Single();
 
-        Assert.Contains(ex.Diagnostics, d => d.Reason.Contains(typeof(Collection<long>).ToString(), StringComparison.Ordinal));
+        Assert.Null(projected.Items.Single().Items);
     }
 
     [Fact]

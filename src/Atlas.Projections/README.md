@@ -21,7 +21,7 @@ var dtos = db.Blogs
     .ToList();
 ```
 
-The configuration is validated eagerly at the call site; non-projectable constructs (delegate-form `ConvertUsing`, missing maps, unmapped destination members) throw `AtlasProjectionException` listing every problem. Default recursion depth is 3 (per-call override available).
+The configuration is validated eagerly at the call site; non-projectable constructs (delegate-form `ConvertUsing`, missing maps, unmapped destination members) throw `AtlasProjectionException` listing every problem. Default depth is 3 (per-call `maxDepth` override available). Each mapped object costs one level, whether it is a single member or an element of a collection; a nested object or a collection of mapped objects that would go deeper is projected as `null`, which is also what stops self-referencing types such as `Category.Children: List<Category>`.
 
 ## Expression translation (`UseAsDataSource`)
 
