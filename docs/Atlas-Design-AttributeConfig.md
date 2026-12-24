@@ -561,6 +561,8 @@ var actionType = typeof(Action<>).MakeGenericType(imemberConfigClosed);
 var optionsCallback = Expression.Lambda(actionType, body, optParam).Compile();
 ```
 
+In the implementation, when the null-substitute attribute (`[DefaultWhenNull]` in the code) has no `[From]` alongside it, the source member is resolved by convention: an exact-name member first, then the convention engine (naming conventions and flattening). The scanner then also emits a `MapFrom` of the resolved path, because the convention engine skips members that already have an explicit binding. A source that cannot be resolved is reported as a configuration error naming the destination member.
+
 **5.4c — Invoke `ForMember<TMember>(selector, optionsCallback)`:**
 
 ```csharp

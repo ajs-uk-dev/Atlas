@@ -81,8 +81,8 @@ The detector is the **third stage** in `GetTypeMap`'s lookup pipeline, after the
 |---|---|---|---|
 | `DynamicShape` | `internal static class` | `src/Atlas/Internal/DynamicShape.cs` | Predicates `IsDynamicShape(Type)` and `IsDynamicPair(TypePair)`; static factory `MaterializeTypeMap(...)` |
 | `DynamicPlanBuilder` | `internal static class` | `src/Atlas/Internal/DynamicPlanBuilder.cs` | Two methods: `BuildDictToPocoLambda(TypeMap, MapperRegistry)` and `BuildPocoToDictLambda(TypeMap, MapperRegistry)`. Called by `ExecutionPlanBuilder` when `TypeMap.IsDynamic` is set. |
-| `MappingInvoker.ConvertObjectTo<T>` | `internal static T` (existing class, new method) | `src/Atlas/Internal/MappingInvoker.cs` | Per-key value coercion helper for the dict→POCO codegen. Delegates to `NumericConversions`, `Convert.ChangeType`, registered TypeMap lookup, and `ConvertibleHelpers` for Guid/DateTime parsing. |
-| `MappingInvoker.SerializeValue` | `internal static object?` (existing class, new method) | `src/Atlas/Internal/MappingInvoker.cs` | POCO→dict per-property emit helper. Boxes primitives, recurses through `mapper.Map<TDecl, ExpandoObject>` for nested POCOs, emits `List<object?>` for collections. |
+| `MappingInvoker.ConvertObjectTo<T>` | `internal static T` (existing class, new method) | `src/Atlas/Internal/MappingInvoker.cs` | Per-key value coercion helper for the dict→POCO codegen. Delegates to `DynamicValueConverter` (numeric and `IConvertible` conversion, string parsing and enum conversion, all with the invariant culture) and to a registered TypeMap lookup. |
+| `MappingInvoker.SerializeValue` | `internal static object?` (existing class, new method) | `src/Atlas/Internal/MappingInvoker.cs` | POCO→dict per-property emit helper. Decides by the value's runtime type: scalars (`DynamicShape.IsScalar`) are stored as they are, enums as their underlying number, nested POCOs are mapped to `ExpandoObject`, and collections are emitted as `List<object?>`. It takes no declared type. |
 | `MappingInvoker.ScanPrefix` | `internal static IDictionary<string, object>?` | `src/Atlas/Internal/MappingInvoker.cs` | Dot-notation fallback scan helper for the dict→POCO codegen. |
 | `MappingInvoker.SerializeCollection<T>` | `internal static List<object?>?` | `src/Atlas/Internal/MappingInvoker.cs` | POCO→dict collection-emit helper. |
 | `MappingInvoker.SerializeDictionary<TKey, TValue>` | `internal static IDictionary<string, object>?` | `src/Atlas/Internal/MappingInvoker.cs` | POCO→dict typed-POCO-dictionary-emit helper. |
@@ -446,32 +446,24 @@ internal static class MappingInvoker
         var srcType = value.GetType();
         var dstType = typeof(T);
 
-        // 1. Numeric widening / IConvertible primitives
-        if (TryNumericOrConvertible(value, srcType, dstType, out var converted))
+        // 1. Numeric / IConvertible conversion, string parsing and enum conversion (invariant culture)
+        if (DynamicValueConverter.TryConvert(value, dstType, out var converted))
             return (T)converted!;
 
-        // 2. Registered (srcRuntimeType, dstType) TypeMap — invokes mapper.Map for nested POCOs
-        if (ctx.Registry.GetTypeMap(new TypePair(srcType, dstType)) is { } nested)
-            return (T)ctx.Mapper.Map(value, srcType, dstType);
-
-        // 3. String parsing: Guid, DateTime, TimeSpan, enum
-        if (value is string s && TryParseString(s, dstType, out var parsed))
-            return (T)parsed!;
-
-        // 4. IDictionary<string, object> → POCO (recursive dynamic detection)
+        // 2. IDictionary<string, object> → POCO (recursive dynamic detection)
         if (value is IDictionary<string, object> sub && IsPocoLike(dstType))
             return (T)ctx.Mapper.Map(sub, typeof(IDictionary<string, object>), dstType);
 
-        // 5. IEnumerable<object> → IEnumerable<TElement> (collection element-mapping)
-        if (value is IEnumerable enumerable && TryGetCollectionElementType(dstType, out var elemType))
-            return (T)ConvertToCollection(enumerable, elemType, dstType, ctx);
+        // 3. Registered (srcRuntimeType, dstType) TypeMap — invokes the nested map
+        if (ctx.Registry.GetTypeMap(new TypePair(srcType, dstType)) is { } nested)
+            return (T)ctx.Mapper.Map(value, srcType, dstType);
 
         throw new AtlasMappingException($"Cannot convert {srcType} value to {dstType}");
     }
 }
 ```
 
-The helper centralizes runtime-typed coercion. **No new conversion semantics** — it composes existing helpers (`NumericConversions`, `Convert.ChangeType`, registered-typemap lookup via `ctx.Mapper`/`ctx.Registry`).
+The helper centralizes runtime-typed coercion. It composes `DynamicValueConverter` and the registered-typemap lookup. Collection destinations go through `ConvertObjectToList<T>` / `ConvertObjectToArray<T>`, which treat a string value as a collection only when the element type is `char` and throw `AtlasMappingException` otherwise. An integral value converts to an enum like a C# cast; enum names parse case-insensitively. Nullable value-type destinations convert (null stays null). Errors raised by a nested map reach the caller with their original exception type (no `TargetInvocationException` wrapper). The pseudocode above is the original design; the implementation takes a `MapperRegistry` and a key for diagnostics instead of a `MappingContext` only.
 
 ### 5.4 `ScanPrefix` — dot-notation fallback
 
@@ -606,25 +598,25 @@ public static List<object?>? SerializeCollection<T>(IEnumerable<T>? src, Mapping
     if (src is null) return null;
     var list = new List<object?>();
     foreach (var item in src)
-        list.Add(SerializeValue(item, typeof(T), ctx));
+        list.Add(SerializeValue(item, ctx));
     return list;
 }
 
-private static object? SerializeValue(object? value, Type declaredType, MappingContext ctx)
+private static object? SerializeValue(object? value, MappingContext ctx)
 {
     if (value is null) return null;
-    if (IsPrimitiveOrString(declaredType)) return value;             // boxed verbatim
-    if (declaredType.IsEnum) return Convert.ChangeType(value, Enum.GetUnderlyingType(declaredType));
-    if (IsTypedPocoDictionary(declaredType, out var keyType, out var valueType))
-        return SerializeDictionaryReflective(value, keyType, valueType, ctx);
-    if (IsCollection(declaredType, out var elemType))
-        return SerializeCollectionReflective(value, elemType, ctx);
-    // Nested POCO: recurse via mapper.Map<TDecl, ExpandoObject>
-    return ctx.Mapper.Map(value, declaredType, typeof(ExpandoObject));
+    var runtimeType = value.GetType();
+    if (DynamicShape.IsScalar(runtimeType)) return value;            // stored as it is
+    if (runtimeType.IsEnum) return Convert.ChangeType(value, Enum.GetUnderlyingType(runtimeType));
+    if (value is IDictionary<string, object>) return value;
+    if (value is IDictionary dictionary) return SerializeLooseDictionary(dictionary, ctx);
+    if (value is IEnumerable enumerable) return SerializeLooseCollection(enumerable, ctx);
+    // Nested POCO: recurse via mapper.Map<TRuntime, ExpandoObject>
+    return ctx.Mapper.Map(value, runtimeType, typeof(ExpandoObject));
 }
 ```
 
-`IsPrimitiveOrString` covers `int`, `long`, `double`, `decimal`, `bool`, `string`, `Guid`, `DateTime`, `DateTimeOffset`, `TimeSpan`, `byte`, `short`, `char`, etc. — anything that round-trips through JSON without further structuring.
+`SerializeValue` decides by the value's runtime type and takes no `declaredType` argument. `DynamicShape.IsScalar` covers the primitives, `string`, `decimal`, `Guid`, `DateTime`, `DateTimeOffset`, `DateOnly`, `TimeOnly`, `TimeSpan` and similar scalar types (`Half`, `Int128`, `UInt128`, `BigInteger`, `byte[]`) — anything that round-trips through JSON without further structuring.
 
 ### 6.5 Typed-POCO-dictionary recursion
 
@@ -636,7 +628,7 @@ public static IDictionary<string, object>? SerializeDictionary<TKey, TValue>(
     if (src is null) return null;
     var dst = new ExpandoObject() as IDictionary<string, object>;
     foreach (var kv in src)
-        dst[kv.Key.ToString()!] = SerializeValue(kv.Value, typeof(TValue), ctx)!;
+        dst[kv.Key.ToString()!] = SerializeValue(kv.Value, ctx)!;
     return dst;
 }
 ```
@@ -788,7 +780,7 @@ As noted in §7.1: explicit registration produces a non-dynamic TypeMap, but the
 - **`null` value at a dict key (dict→POCO).** Reference type / `Nullable<T>` destination → assigned null. Non-nullable value type → `default(T)`.
 - **Missing dict key (dict→POCO).** Fresh map → leave at `default(T)`. Update-in-place → preserved.
 - **Excess dict keys (dict→POCO).** Silently ignored. No exception. Matches AutoMapper's behavior; matches user expectation for "JSON document has more fields than my DTO."
-- **Type-mismatched dict value** (`dict["Age"] = "abc"`, dest `int`). `ConvertObjectTo<int>` → `Convert.ChangeType` → `FormatException` → wrapped in `AtlasMappingException` with key + source-runtime-type + dest-type info.
+- **Type-mismatched dict value** (`dict["Age"] = "abc"`, dest `int`). `ConvertObjectTo<int>` → `DynamicValueConverter.TryConvert` returns false (the invariant-culture parse fails; no exception is used to find that out) → `AtlasMappingException` with key + source-runtime-type + dest-type info.
 - **`null` POCO source (POCO→dict).** Returns `default(TDest)` (i.e., `null`). Existing v1 contract.
 - **Threading.** `ConcurrentDictionary.GetOrAdd` semantics — multiple threads racing on the same closed pair → one materializes, others reuse. Compiled delegate is immutable post-`Seal()`. No new locking required.
 
@@ -883,7 +875,7 @@ Gating predicate + cache integration:
 - Numeric narrowing: `long → int` where the long fits → success.
 - Nullable: `Dictionary<string, object> { ["Age"] = null }` → `int? Age` = null.
 - Nullable: same → `int Age` (non-nullable) = `0` (default fallback).
-- String parsing: `"550e8400..." → Guid`, `"2026-05-06" → DateTime`, `"42" → int` (via `Convert.ChangeType`), `"3.14" → double`.
+- String parsing: `"550e8400..." → Guid`, `"2026-05-06" → DateTime`, `"42" → int` (invariant-culture parse), `"3.14" → double`.
 - Nested POCO via top-level nested-dict key.
 - Nested POCO via top-level key holding a typed POCO instance directly (the `else if (v is Customer typed)` branch).
 - Nested POCO via dot-notation prefix scan when top-level key absent.
@@ -974,7 +966,7 @@ Use cases: JSON documents, MongoDB BSON, configuration-shaped inputs.
 // Reading: dict → POCO
 var dict = new Dictionary<string, object>
 {
-    ["OrderId"] = 42L,                              // long → int via NumericConversions
+    ["OrderId"] = 42L,                              // long → int
     ["CustomerName"] = "Alice",
     ["Customer.Email"] = "alice@example.com",       // dot-notation populates nested
     ["Lines"] = new[] { new Dictionary<string, object> { ["Sku"] = "X" } }
@@ -998,7 +990,7 @@ Behavior summary:
 - Excess dict keys silently ignored.
 - Nested POCOs read from nested-dict values OR from dot-notation keys (`"Customer.Email"`); top-level wins.
 - Nested POCOs emit as nested `ExpandoObject` regardless of outer destination shape.
-- Enums emit as underlying integer; read via `Convert.ChangeType`.
+- Enums emit as underlying integer; an integral value converts back to an enum like a C# cast, and names parse case-insensitively.
 - `Atlas.Projections` rejects dynamic-shape mappings (LINQ providers can't translate
   arbitrary key lookups).
 
@@ -1051,8 +1043,8 @@ Concrete worked examples to walk through during plan signing-off:
 
 1. **3-level nested dot-notation.** `dict = { "A.B.C": 42 }` → `Root` with `Root.A` (POCO) → `A.B` (POCO) → `int B.C`. Walk through the codegen: outer materialization scans for `"A."` prefix → synthesizes `{ "B.C": 42 }` → recursive map for type `A` → no `"B"` key → scan for `"B."` prefix → synthesizes `{ "C": 42 }` → recursive map for type `B` → key `"C"` found → set `B.C = 42`.
 2. **Mixed top-level + dot-notation.** `dict = { "Customer": { "Name": "alice" }, "Customer.Email": "alice@x" }` → top-level wins; the dot-notation sibling is ignored. The recursive map for `Customer` only sees `{ "Name": "alice" }`. `dst.Customer.Email` left at default. Test in `DynamicMapping_DictToPoco_Tests`.
-3. **Numeric widening with `Nullable<T>` destination.** `dict = { "Age": 42L }` → `int? Age`. `ConvertObjectTo<int?>(42L)` → `value is int? direct` is FALSE → `TryNumericOrConvertible(42L, typeof(long), typeof(int?))` → asymmetric-nullable widening branch (#8 follow-on) → `(int?)(int)42L = 42`. Bug-6 lesson applied: the asymmetric-nullable branches added in NullSubstitution's scope-expansion ARE consumed here.
-4. **Enum source, integer destination.** `dict = { "Status": "Active" }` → `int Status`. `ConvertObjectTo<int>("Active")` → string parsing tries `Convert.ChangeType("Active", typeof(int))` → `FormatException`. The codegen does NOT auto-resolve "Active" to its enum-integer value — that would require knowing about a destination-side enum type, which is absent in this case (dest is `int`). User must either map to `Status status` (enum-typed dest, which `Convert.ChangeType` handles via `Enum.Parse`) or pass `dict = { "Status": 1 }`.
+3. **Numeric widening with `Nullable<T>` destination.** `dict = { "Age": 42L }` → `int? Age`. `ConvertObjectTo<int?>(42L)` → `value is int? direct` is FALSE → `DynamicValueConverter.TryConvert(42L, typeof(int?))` → converts to the underlying type `int` → `(int?)42`. Bug-6 lesson applied: the asymmetric-nullable branches added in NullSubstitution's scope-expansion ARE consumed here.
+4. **Enum source, integer destination.** `dict = { "Status": "Active" }` → `int Status`. `ConvertObjectTo<int>("Active")` → the invariant-culture integer parse fails → `AtlasMappingException`. The codegen does NOT auto-resolve "Active" to its enum-integer value — that would require knowing about a destination-side enum type, which is absent in this case (dest is `int`). User must either map to `Status status` (enum-typed dest; names parse case-insensitively) or pass `dict = { "Status": 1 }`.
 5. **Cross-task dependency.** Plan task adds `TypeMap.IsDynamic` field; subsequent task adds `MapperRegistry.GetTypeMap` extension that USES the field. Cross-task stub-and-replace pattern (per the OpenGenerics workflow learning): Task N adds `IsDynamic` field with a TEMPORARY stub if the field's writer doesn't exist yet; Task N+1 replaces the stub with the real materializer. Plan stage to confirm the dependency order.
 
 ### 11.8 Implementation-stage ordering hint
