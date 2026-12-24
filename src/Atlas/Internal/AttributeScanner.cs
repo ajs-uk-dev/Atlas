@@ -236,16 +236,37 @@ internal static class AttributeScanner
     {
         var attribute = target.Property.GetCustomAttribute<DefaultWhenNullAttribute>(inherit: false)!;
         cfg.AddDeferredBinding((configurationOptions, errors) =>
+            ResolveDeferredNullSubstitute(cfg, target, attribute, configurationOptions, errors));
+    }
+
+    private static void ResolveDeferredNullSubstitute(
+        MapperConfigurationExpression cfg,
+        MemberTarget target,
+        DefaultWhenNullAttribute attribute,
+        ConventionOptions configurationOptions,
+        List<ConfigurationError> errors)
+    {
+        var typeMap = cfg.TryGetTypeMap(new TypePair(target.SourceType, target.DestinationType));
+        var request = new NullSubstituteRequest(
+            attribute, target.Property, target.SourceType, target.DestinationType, target.MemberConfigType,
+            ConventionEngine.ApplyProfile(configurationOptions, typeMap?.OriginatingProfile));
+
+        var path = ConventionEngine.TryResolve(request.SourceType, request.Property, request.Conventions);
+        if (path is null)
         {
-            var profile = cfg.TryGetTypeMap(new TypePair(target.SourceType, target.DestinationType))?.OriginatingProfile;
-            var request = new NullSubstituteRequest(
-                attribute, target.Property, target.SourceType, target.DestinationType, target.MemberConfigType,
-                ConventionEngine.ApplyProfile(configurationOptions, profile));
-            var operations = new List<Action<object>>();
-            AddNullSubstituteOperations(request, null, operations, errors);
-            if (operations.Count > 0)
-                target.ApplyOperations(operations);
-        });
+            errors.Add(NoConventionSourceError(request));
+            return;
+        }
+
+        var leafType = path.Members[^1].PropertyType;
+        if (!ValidateNullSubstituteCompatibility(leafType, attribute.ConstantValue,
+                request.SourceType, request.DestinationType, request.Property.Name, errors))
+            return;
+
+        target.ApplyOperations([NullSubstituteOperation(request.MemberConfigType, leafType, attribute.ConstantValue)]);
+        var binding = typeMap?.PropertyMaps.FirstOrDefault(p => p.Name == request.Property.Name);
+        if (binding is not null)
+            binding.SourcePath = path;
     }
 
     private static Action<Atlas.Configuration.IMemberConfigurationExpression<TSrc, TDst, TMember>>
@@ -311,16 +332,16 @@ internal static class AttributeScanner
         List<ConfigurationError> errors)
     {
         var resolvedSourceType = sourceMemberType;
-        LambdaExpression? conventionSourceLambda = null;
+        LambdaExpression? exactSourceLambda = null;
         if (resolvedSourceType is null)
         {
-            conventionSourceLambda = BuildConventionSourcePathExpression(request.SourceType, request.Property, request.Conventions);
-            if (conventionSourceLambda is null)
+            exactSourceLambda = BuildExactNameSourceExpression(request.SourceType, request.Property);
+            if (exactSourceLambda is null)
             {
                 errors.Add(NoConventionSourceError(request));
                 return;
             }
-            resolvedSourceType = conventionSourceLambda.ReturnType;
+            resolvedSourceType = exactSourceLambda.ReturnType;
         }
 
         var constantValue = request.Attribute.ConstantValue;
@@ -329,8 +350,8 @@ internal static class AttributeScanner
             return;
 
         // The convention engine skips members with an explicit binding, so one needs a source expression.
-        if (conventionSourceLambda is not null)
-            operations.Add(MapFromOperation(request.MemberConfigType, conventionSourceLambda, resolvedSourceType));
+        if (exactSourceLambda is not null)
+            operations.Add(MapFromOperation(request.MemberConfigType, exactSourceLambda, resolvedSourceType));
 
         operations.Add(NullSubstituteOperation(request.MemberConfigType, resolvedSourceType, constantValue));
     }
@@ -367,39 +388,9 @@ internal static class AttributeScanner
     }
 
     /// <summary>
-    /// Builds a <c>Func&lt;TSrc, TMember&gt;</c> lambda for the source member the naming
-    /// conventions resolve for <paramref name="destProp"/>: an exact-name public property or
-    /// field first, then the convention engine (naming conventions, flattening).
-    /// Returns <c>null</c> if no member is found.
+    /// Builds a <c>Func&lt;TSrc, TMember&gt;</c> lambda for the exact-name public property or
+    /// field of <paramref name="srcType"/>. Returns <c>null</c> if there is none.
     /// </summary>
-    private static LambdaExpression? BuildConventionSourcePathExpression(
-        Type srcType, PropertyInfo destProp, ConventionOptions conventions)
-    {
-        var exact = BuildExactNameSourceExpression(srcType, destProp);
-        if (exact is not null) return exact;
-
-        var path = ConventionEngine.TryResolve(srcType, destProp, conventions);
-        return path is null ? null : BuildNullSafePathExpression(srcType, path.Members);
-    }
-
-    private static LambdaExpression BuildNullSafePathExpression(Type srcType, IReadOnlyList<PropertyInfo> members)
-    {
-        var srcParam = Expression.Parameter(srcType, "s");
-        Expression current = srcParam;
-        foreach (var member in members)
-        {
-            var access = Expression.Property(current, member);
-            current = !current.Type.IsValueType && current != srcParam
-                ? Expression.Condition(
-                    Expression.ReferenceEqual(current, Expression.Constant(null, current.Type)),
-                    Expression.Default(access.Type),
-                    access)
-                : access;
-        }
-        var funcType = typeof(Func<,>).MakeGenericType(srcType, current.Type);
-        return Expression.Lambda(funcType, current, srcParam);
-    }
-
     private static LambdaExpression? BuildExactNameSourceExpression(Type srcType, PropertyInfo destProp)
     {
         var srcParam = Expression.Parameter(srcType, "s");

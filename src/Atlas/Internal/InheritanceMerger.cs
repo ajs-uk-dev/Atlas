@@ -15,15 +15,15 @@ internal static class InheritanceMerger
     /// the derived map re-resolves its own conventions.
     /// </summary>
     public static void MergeBaseConfig(TypeMap baseTm, TypeMap derivedTm) =>
-        MergeBaseConfig(baseTm, derivedTm, mergeHooks: true);
+        MergeBaseConfig(baseTm, derivedTm, mergeHooks: true, new HashSet<PropertyMap>());
 
-    private static void MergeBaseConfig(TypeMap baseTm, TypeMap derivedTm, bool mergeHooks)
+    private static void MergeBaseConfig(TypeMap baseTm, TypeMap derivedTm, bool mergeHooks, HashSet<PropertyMap> inherited)
     {
-        foreach (var basePm in baseTm.PropertyMaps)
-        {
-            if (basePm.IsExplicit)
-                MergeBinding(basePm, derivedTm);
-        }
+        var explicitBindings = baseTm.PropertyMaps
+            .Where(pm => pm.IsExplicit)
+            .OrderBy(pm => pm.DestinationCtorParameter is not null);
+        foreach (var basePm in explicitBindings)
+            MergeBinding(basePm, derivedTm, inherited);
 
         // TypeMap-level flag merge (OR semantics: once set, stays set).
         if (baseTm.PreserveReferences)
@@ -33,9 +33,9 @@ internal static class InheritanceMerger
             MergeHooks(baseTm, derivedTm);
     }
 
-    private static void MergeBinding(PropertyMap basePm, TypeMap derivedTm)
+    private static void MergeBinding(PropertyMap basePm, TypeMap derivedTm, HashSet<PropertyMap> inherited)
     {
-        if (basePm.DestinationPath is { Count: > 1 } path && DerivedOverridesPath(derivedTm, path))
+        if (basePm.DestinationPath is { Count: > 1 } path && DerivedOverridesPath(derivedTm, path, inherited))
             return;
 
         var derivedPm = FindDerivedBinding(basePm, derivedTm);
@@ -47,19 +47,22 @@ internal static class InheritanceMerger
             CopyConfig(basePm, clone);
             clone.IsExplicit = true;
             derivedTm.PropertyMaps.Add(clone);
+            inherited.Add(clone);
             return;
         }
 
         if (derivedPm.IsExplicit) return;
         CopyConfig(basePm, derivedPm);
         derivedPm.IsExplicit = true;
+        inherited.Add(derivedPm);
     }
 
-    private static bool DerivedOverridesPath(TypeMap derivedTm, IReadOnlyList<PropertyInfo> basePath)
+    private static bool DerivedOverridesPath(
+        TypeMap derivedTm, IReadOnlyList<PropertyInfo> basePath, IReadOnlySet<PropertyMap> inherited)
     {
         foreach (var pm in derivedTm.PropertyMaps)
         {
-            if (!pm.IsExplicit || pm.DestinationCtorParameter is not null) continue;
+            if (!pm.IsExplicit || pm.DestinationCtorParameter is not null || inherited.Contains(pm)) continue;
             var names = pm.DestinationPath is { } path ? path.Select(p => p.Name).ToArray() : [pm.Name];
             var shared = Math.Min(names.Length, basePath.Count);
             if (names.Take(shared).SequenceEqual(basePath.Take(shared).Select(p => p.Name)))
@@ -179,12 +182,13 @@ internal static class InheritanceMerger
 
         // Phase 2: merge in topological order. Cycles impossible by C# type system.
         var sorted = TopologicalSort(typeMaps, pairIndex);
+        var inherited = new HashSet<PropertyMap>();
         foreach (var tm in sorted)
         {
             foreach (var derivedPair in tm.IncludedDerived)
             {
                 if (!pairIndex.TryGetValue(derivedPair, out var derivedTm)) continue;
-                MergeBaseConfig(tm, derivedTm, mergeHooks: false);
+                MergeBaseConfig(tm, derivedTm, mergeHooks: false, inherited);
             }
         }
         InheritHooks(sorted, pairIndex);

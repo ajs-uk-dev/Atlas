@@ -303,6 +303,73 @@ public class InheritanceFindingsTests
 
         Assert.Equal(["twice", "twice"], dto.Log);
     }
+
+    [Fact]
+    public void ForPath_Inherited_WithBaseParentMemberMapFrom_BehavesLikeBaseMap()
+    {
+        var mapper = new MapperConfiguration(c =>
+        {
+            c.CreateMap<IfRpSrc, IfRpDto>()
+                .ForMember(d => d.Inner, o => o.MapFrom(s => new IfRpInner { X = 1 }))
+                .ForPath(d => d.Inner!.X, o => o.MapFrom(s => 99))
+                .Include<IfRpDerivedSrc, IfRpDerivedDto>();
+            c.CreateMap<IfRpDerivedSrc, IfRpDerivedDto>();
+        }).CreateMapper();
+
+        Assert.Equal(99, mapper.Map<IfRpSrc, IfRpDto>(new IfRpSrc()).Inner!.X);
+        Assert.Equal(99, mapper.Map<IfRpDerivedSrc, IfRpDerivedDto>(new IfRpDerivedSrc()).Inner!.X);
+    }
+
+    [Fact]
+    public void ForPath_Inherited_WithBaseParentMemberIgnore_BehavesLikeBaseMap()
+    {
+        var mapper = new MapperConfiguration(c =>
+        {
+            c.CreateMap<IfRpSrc, IfRpDto>()
+                .ForMember(d => d.Inner, o => o.Ignore())
+                .ForPath(d => d.Inner!.X, o => o.MapFrom(s => 99))
+                .Include<IfRpDerivedSrc, IfRpDerivedDto>();
+            c.CreateMap<IfRpDerivedSrc, IfRpDerivedDto>();
+        }).CreateMapper();
+
+        Assert.Equal(99, mapper.Map<IfRpSrc, IfRpDto>(new IfRpSrc()).Inner!.X);
+        Assert.Equal(99, mapper.Map<IfRpDerivedSrc, IfRpDerivedDto>(new IfRpDerivedSrc()).Inner!.X);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void CtorParam_FallingBackToProperty_LosesToBasePropertyBinding_InEitherCallOrder(bool ctorFirst)
+    {
+        var mapper = new MapperConfiguration(c =>
+        {
+            var map = c.CreateMap<IfRecSrc, IfCmDto>();
+            if (ctorFirst)
+                map.ForCtorParam("name", o => o.MapFrom(s => "ctor")).ForMember(d => d.Name, o => o.MapFrom(s => "member"));
+            else
+                map.ForMember(d => d.Name, o => o.MapFrom(s => "member")).ForCtorParam("name", o => o.MapFrom(s => "ctor"));
+            map.Include<IfRecDerivedSrc, IfCmDerivedDto>();
+            c.CreateMap<IfRecDerivedSrc, IfCmDerivedDto>();
+        }).CreateMapper();
+
+        Assert.Equal("member", mapper.Map<IfRecSrc, IfCmDto>(new IfRecSrc()).Name);
+        Assert.Equal("member", mapper.Map<IfRecDerivedSrc, IfCmDerivedDto>(new IfRecDerivedSrc()).Name);
+    }
+
+    [Fact]
+    public void CtorParam_FallingBackToProperty_LosesToDerivedOwnPropertyBinding()
+    {
+        var mapper = new MapperConfiguration(c =>
+        {
+            c.CreateMap<IfRecSrc, IfCmDto>()
+                .ForCtorParam("name", o => o.MapFrom(s => "ctor"))
+                .Include<IfRecDerivedSrc, IfCmDerivedDto>();
+            c.CreateMap<IfRecDerivedSrc, IfCmDerivedDto>()
+                .ForMember(d => d.Name, o => o.MapFrom(s => "own"));
+        }).CreateMapper();
+
+        Assert.Equal("own", mapper.Map<IfRecDerivedSrc, IfCmDerivedDto>(new IfRecDerivedSrc()).Name);
+    }
 }
 
 public class IfRoot { }
@@ -377,3 +444,19 @@ public class IfBothInterfaces : IIfShallow, IIfDeep { }
 public class IfIfaceDto { }
 public class IfShallowDto : IfIfaceDto { }
 public class IfDeepDto : IfIfaceDto { }
+
+public class IfRpInner { public int X { get; set; } }
+public class IfRpSrc { }
+public class IfRpDerivedSrc : IfRpSrc { }
+public class IfRpDto { public IfRpInner? Inner { get; set; } }
+public class IfRpDerivedDto : IfRpDto { }
+
+public class IfCmDto
+{
+    public IfCmDto(string name) { Name = name; }
+    public string Name { get; set; }
+}
+public class IfCmDerivedDto : IfCmDto
+{
+    public IfCmDerivedDto() : base("") { }
+}
