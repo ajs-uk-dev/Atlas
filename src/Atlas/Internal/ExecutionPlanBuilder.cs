@@ -569,7 +569,7 @@ internal static class ExecutionPlanBuilder
         var dstUnderlying = Nullable.GetUnderlyingType(targetType);
         if (srcUnderlying is not null && dstUnderlying is null
             && (srcUnderlying == targetType || NumericConversions.HasImplicitConversion(srcUnderlying, targetType)))
-            return Expression.Convert(source, targetType);
+            return UnwrapNullableOrDefault(source, srcUnderlying, targetType);
         if (srcUnderlying is null && dstUnderlying is not null
             && (source.Type == dstUnderlying || NumericConversions.HasImplicitConversion(source.Type, dstUnderlying)))
             return Expression.Convert(source, targetType);
@@ -586,6 +586,12 @@ internal static class ExecutionPlanBuilder
 
         // Fallback: nested map invocation
         return BuildNestedInvoke(source, targetType, ctxParam, registry);
+    }
+
+    private static Expression UnwrapNullableOrDefault(Expression source, Type underlying, Type targetType)
+    {
+        var unwrapped = Expression.Coalesce(source, Expression.Default(underlying));
+        return unwrapped.Type == targetType ? unwrapped : Expression.Convert(unwrapped, targetType);
     }
 
     private static Expression BuildNestedInvoke(Expression source, Type destType, ParameterExpression ctxParam, MapperRegistry registry)
