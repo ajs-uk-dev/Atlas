@@ -217,7 +217,7 @@ internal static class ExecutionPlanBuilder
         var locals = new List<ParameterExpression>();
 
         // ── Cache preamble: only for reference-type sources ──────────────────────
-        if (UsesReferenceCache(srcType, dstType))
+        if (CanBeNull(srcType))
         {
             // Cache check: if (ctx != null && ctx.TryGet((object)src, typeof(TDst), out cached))
             //                 return;   // already being updated — skip to break cycles
@@ -380,7 +380,7 @@ internal static class ExecutionPlanBuilder
         var locals = new List<ParameterExpression> { destVar };
 
         // ── Cache preamble: only for reference-type sources ──────────────────────
-        if (UsesReferenceCache(srcType, dstType))
+        if (CanBeNull(srcType))
         {
             // Declare a local to receive the out parameter from TryGet.
             var cachedVar = Expression.Variable(typeof(object), "cached");
@@ -405,17 +405,9 @@ internal static class ExecutionPlanBuilder
         statements.Add(Expression.Assign(destVar, newDest));
 
         // ── Cache register: immediately after allocation, before member emit ─────
-        if (UsesReferenceCache(srcType, dstType))
+        if (CanBeNull(srcType))
         {
-            // if (ctx != null) ctx.Register((object)src, typeof(TDst), (object)dest);
-            statements.Add(Expression.IfThen(
-                Expression.NotEqual(ctxParam, Expression.Constant(null, typeof(MappingContext))),
-                Expression.Call(
-                    ctxParam,
-                    MappingContextRegisterMethod,
-                    Expression.Convert(srcParam, typeof(object)),
-                    Expression.Constant(dstType, typeof(Type)),
-                    Expression.Convert(destVar, typeof(object)))));
+            statements.Add(BuildCacheRegister(ctxParam, srcParam, dstType, destVar));
         }
 
         // NEW: emit BeforeHooks (FIFO order).
@@ -449,6 +441,9 @@ internal static class ExecutionPlanBuilder
         // NEW: emit AfterHooks (FIFO order).
         foreach (var hookEntry in typeMap.AfterHooks)
             statements.Add(BuildHookCall(hookEntry, srcParam, destVar, registry));
+
+        if (CanBeNull(srcType) && dstType.IsValueType)
+            statements.Add(BuildCacheRegister(ctxParam, srcParam, dstType, destVar));
 
         // Return label at end: default value is destVar (normal non-cached path).
         statements.Add(Expression.Label(returnLabel, destVar));
@@ -562,8 +557,19 @@ internal static class ExecutionPlanBuilder
 
     private static bool CanBeNull(Type type) => !type.IsValueType;
 
-    private static bool UsesReferenceCache(Type sourceType, Type destinationType) =>
-        CanBeNull(sourceType) && CanBeNull(destinationType);
+    private static Expression BuildCacheRegister(
+        ParameterExpression ctxParam,
+        ParameterExpression srcParam,
+        Type dstType,
+        Expression destination) =>
+        Expression.IfThen(
+            Expression.NotEqual(ctxParam, Expression.Constant(null, typeof(MappingContext))),
+            Expression.Call(
+                ctxParam,
+                MappingContextRegisterMethod,
+                Expression.Convert(srcParam, typeof(object)),
+                Expression.Constant(dstType, typeof(Type)),
+                Expression.Convert(destination, typeof(object))));
 
     private static Expression ConvertOrMap(Expression source, Type targetType, ParameterExpression ctxParam, MapperRegistry registry)
     {
