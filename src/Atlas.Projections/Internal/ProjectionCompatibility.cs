@@ -10,6 +10,8 @@ namespace Atlas.Projections.Internal;
 /// </summary>
 internal static class ProjectionCompatibility
 {
+    public const string CustomConverterReason = "ConvertUsing(...) — delegate-form converter is in-memory only.";
+
     public static bool IsTypeMapProjectable(TypeMap tm, out string? reason)
     {
         if (tm.IsDynamic)
@@ -26,7 +28,7 @@ internal static class ProjectionCompatibility
 
         if (tm.CustomConverter is not null)
         {
-            reason = "ConvertUsing(...) — delegate-form converter is in-memory only.";
+            reason = CustomConverterReason;
             return false;
         }
 

@@ -45,40 +45,52 @@ internal static class ProjectionValidator
             return;
         }
 
-        foreach (var pm in tm.PropertyMaps)
+        if (EnumMapProjection.IsEnumMap(tm))
         {
-            if (pm.Ignored) continue;
-            if (!ProjectionCompatibility.IsBindingProjectable(pm, out var bindingReason))
-            {
+            if (!EnumMapProjection.TryGetUnresolvedReason(tm, out var enumReason))
                 diagnostics.Add(new ProjectionDiagnostic(
-                    pair.Source, pair.Destination, pm.Name, bindingReason!));
-                continue;
-            }
-            if (pm.HasConstant) continue;
-            if (pm.CustomExpression is not null) continue;
-            if (pm.SourcePath is null)
-            {
-                diagnostics.Add(new ProjectionDiagnostic(
-                    pair.Source, pair.Destination, pm.Name,
-                    "Unmapped — projection requires every destination binding resolved."));
-                continue;
-            }
-
-            var leaf = pm.SourcePath.Members[^1].PropertyType;
-            var target = pm.DestinationType;
-            if (leaf == target || target.IsAssignableFrom(leaf)) continue;
-            if (NumericConversions.HasImplicitConversion(leaf, target)) continue;
-
-            // Dictionary<,> destinations are out-of-scope for v1; the validator does not special-case them.
-            if (IsCollection(leaf) && IsCollection(target))
-            {
-                Walk(new TypePair(GetEnumerableElementType(leaf)!, GetEnumerableElementType(target)!),
-                    depth + 1, registry, visited, diagnostics, maxDepth);
-                continue;
-            }
-
-            Walk(new TypePair(leaf, target), depth + 1, registry, visited, diagnostics, maxDepth);
+                    pair.Source, pair.Destination, EnumMapProjection.DiagnosticMember, enumReason!));
+            return;
         }
+
+        foreach (var pm in tm.PropertyMaps)
+            WalkBinding(pm, pair, depth, registry, visited, diagnostics, maxDepth);
+    }
+
+    private static void WalkBinding(
+        PropertyMap pm,
+        TypePair pair,
+        int depth,
+        MapperRegistry registry,
+        HashSet<TypePair> visited,
+        List<ProjectionDiagnostic> diagnostics,
+        int maxDepth)
+    {
+        if (pm.Ignored) return;
+        if (!ProjectionCompatibility.IsBindingProjectable(pm, out var bindingReason))
+        {
+            diagnostics.Add(new ProjectionDiagnostic(
+                pair.Source, pair.Destination, pm.Name, bindingReason!));
+            return;
+        }
+        if (pm.HasConstant) return;
+        var leaf = pm.CustomExpression?.Body.Type ?? pm.SourcePath?.Members[^1].PropertyType;
+        if (leaf is null)
+        {
+            diagnostics.Add(new ProjectionDiagnostic(
+                pair.Source, pair.Destination, pm.Name,
+                "Unmapped — projection requires every destination binding resolved."));
+            return;
+        }
+
+        var target = pm.DestinationType;
+        if (ScalarConversion.IsSupported(leaf, target)) return;
+
+        // Dictionary<,> destinations are out-of-scope for v1; the validator does not special-case them.
+        var nextPair = IsCollection(leaf) && IsCollection(target)
+            ? new TypePair(GetEnumerableElementType(leaf)!, GetEnumerableElementType(target)!)
+            : new TypePair(leaf, target);
+        Walk(nextPair, depth + 1, registry, visited, diagnostics, maxDepth);
     }
 
     private static bool IsCollection(Type t) =>
