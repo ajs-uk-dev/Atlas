@@ -147,6 +147,9 @@ internal static class ProjectionPlanBuilder
         var converted = ScalarConversion.TryConvert(source, targetType);
         if (converted is not null) return converted;
 
+        if (EnumMapProjection.IsNullableShape(registry, source.Type, targetType))
+            return EnumMapProjection.BuildForShape(source, targetType);
+
         if (IsCollection(source.Type) && IsCollection(targetType))
             return BuildCollectionProjection(source, targetType, depth, registry, maxDepth);
 
@@ -193,20 +196,7 @@ internal static class ProjectionPlanBuilder
         var srcElem = GetEnumerableElementType(sourceExpr.Type)!;
         var dstElem = GetEnumerableElementType(targetType)!;
 
-        var elementMap = registry.GetTypeMap(new TypePair(srcElem, dstElem));
-        Expression selector;
-        if (elementMap is not null)
-        {
-            var itemParam = Expression.Parameter(srcElem, "i");
-            var itemBody = BuildBody(elementMap, itemParam, depth + 1, registry, maxDepth);
-            selector = Expression.Lambda(itemBody, itemParam);
-        }
-        else
-        {
-            // No element map — identity (covers e.g. List<string> -> List<string>).
-            var itemParam = Expression.Parameter(srcElem, "i");
-            selector = Expression.Lambda(itemParam, itemParam);
-        }
+        var selector = BuildElementSelector(srcElem, dstElem, depth, registry, maxDepth);
 
         var selectCall = Expression.Call(
             typeof(Enumerable),
@@ -220,6 +210,23 @@ internal static class ProjectionPlanBuilder
         if (IsListLike(targetType))
             return Expression.Call(typeof(Enumerable), nameof(Enumerable.ToList), new[] { dstElem }, selectCall);
         return selectCall; // IEnumerable<T> destination
+    }
+
+    private static LambdaExpression BuildElementSelector(
+        Type srcElem,
+        Type dstElem,
+        int depth,
+        MapperRegistry registry,
+        int maxDepth)
+    {
+        var itemParam = Expression.Parameter(srcElem, "i");
+        var elementMap = registry.GetTypeMap(new TypePair(srcElem, dstElem));
+        if (elementMap is not null && EnumMapProjection.IsEnumMap(elementMap))
+            return Expression.Lambda(EnumMapProjection.Build(elementMap, itemParam), itemParam);
+        if (elementMap is not null)
+            return Expression.Lambda(BuildBody(elementMap, itemParam, depth + 1, registry, maxDepth), itemParam);
+
+        return Expression.Lambda(ConvertOrInline(itemParam, dstElem, depth + 1, registry, maxDepth), itemParam);
     }
 
     private static Expression BuildNullSafePath(Expression source, IReadOnlyList<PropertyInfo> path)
