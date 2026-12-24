@@ -10,10 +10,12 @@ namespace Atlas.Internal;
 internal sealed class MapperRegistry
 {
     private readonly ConcurrentDictionary<TypePair, TypeMap> _typeMaps;
-    private readonly Dictionary<TypePair, Delegate> _delegates = new();
-    private readonly Dictionary<TypePair, Delegate> _updateDelegates = new();
-    private readonly Dictionary<TypePair, int> _compileCounts = new();
-    private readonly Lock _lock = new();
+    private readonly ConcurrentDictionary<TypePair, PairEntry> _pairs = new();
+    private readonly ConcurrentDictionary<TypePair, PairEntry> _updatePairs = new();
+    private readonly ConcurrentDictionary<TypePair, object> _objectMappers = new();
+    private readonly ConcurrentDictionary<TypePair, int> _compileCounts = new();
+    private readonly ContextRequirementAnalyzer _contextAnalyzer;
+    private readonly Lock _compileLock = new();
 
     private readonly IReadOnlyList<OpenGenericTypeMap> _openGenericMaps;
     private readonly ValueTransformerCollection _globalTransformers;
@@ -49,6 +51,7 @@ internal sealed class MapperRegistry
     {
         _typeMaps = new ConcurrentDictionary<TypePair, TypeMap>(
             typeMaps.ToDictionary(t => t.Pair));
+        _contextAnalyzer = new ContextRequirementAnalyzer(this);
         StringToEnumCache = stringToEnumCache ?? new StringToEnumCache();
         ServiceProvider = serviceProvider;
         _openGenericMaps = openGenericMaps ?? Array.Empty<OpenGenericTypeMap>();
@@ -85,53 +88,98 @@ internal sealed class MapperRegistry
 
     public IReadOnlyCollection<TypeMap> AllTypeMaps => (IReadOnlyCollection<TypeMap>)_typeMaps.Values;
 
+    /// <summary>Whether mapping <paramref name="pair"/> needs a <see cref="MappingContext"/> (some reachable map preserves references).</summary>
+    public bool NeedsContext(TypePair pair) => _contextAnalyzer.Requires(pair);
+
     public bool TryGetDelegate(TypePair pair, out Delegate? del)
     {
-        lock (_lock)
-        {
-            return _delegates.TryGetValue(pair, out del);
-        }
+        var found = _pairs.TryGetValue(pair, out var entry);
+        del = entry?.Mapping;
+        return found;
     }
 
-    public bool HasDelegate(TypePair pair)
-    {
-        lock (_lock) { return _delegates.ContainsKey(pair); }
-    }
+    public bool HasDelegate(TypePair pair) => _pairs.ContainsKey(pair);
 
-    public int CompileCountFor(TypePair pair)
-    {
-        lock (_lock)
-        {
-            return _compileCounts.TryGetValue(pair, out var c) ? c : 0;
-        }
-    }
+    public int CompileCountFor(TypePair pair) => _compileCounts.TryGetValue(pair, out var c) ? c : 0;
 
     /// <summary>
-    /// Atomically returns the compiled delegate for <paramref name="pair"/>, building and caching it
-    /// (via <paramref name="compile"/>) on first request. The build call is held under the registry lock,
-    /// so concurrent callers see a single compile per type-pair.
+    /// Returns the compiled delegate for <paramref name="pair"/>, building and caching it
+    /// (via <paramref name="compile"/>) on first request. Reads take no lock; the build runs under the
+    /// compile lock, so concurrent callers see a single compile per type-pair.
     /// </summary>
     public Delegate GetOrCompile(TypePair pair, Func<TypePair, Delegate> compile)
     {
-        lock (_lock)
-        {
-            if (_delegates.TryGetValue(pair, out var existing)) return existing;
-            var fresh = compile(pair);
-            _delegates[pair] = fresh;
-            _compileCounts[pair] = (_compileCounts.TryGetValue(pair, out var c) ? c : 0) + 1;
-            return fresh;
-        }
+        if (_pairs.TryGetValue(pair, out var cached)) return cached.Mapping;
+        return GetOrBuild(_pairs, pair, () => new PairEntry(compile(pair), NeedsContext(pair), isIdentity: false))!.Mapping;
     }
 
     public void Register(TypePair pair, Delegate del)
     {
-        lock (_lock)
+        if (_pairs.ContainsKey(pair)) return;
+        GetOrBuild(_pairs, pair, () => new PairEntry(del, NeedsContext(pair), isIdentity: false));
+    }
+
+    /// <summary>The cached entry for the pair, compiling its map or collection plan on first use; throws when the pair cannot be mapped.</summary>
+    /// <exception cref="InvalidOperationException">No map is registered and the pair is neither two collections nor one type.</exception>
+    public PairEntry GetEntry<TSource, TDestination>() =>
+        TryGetEntry<TSource, TDestination>()
+        ?? throw new InvalidOperationException($"No map registered for {typeof(TSource).Name} -> {typeof(TDestination).Name}.");
+
+    /// <summary>As <see cref="GetEntry{TSource, TDestination}"/>, but returns <c>null</c> when the pair cannot be mapped.</summary>
+    public PairEntry? TryGetEntry<TSource, TDestination>()
+    {
+        var pair = new TypePair(typeof(TSource), typeof(TDestination));
+        return _pairs.TryGetValue(pair, out var entry) ? entry : AddEntry<TSource, TDestination>(pair);
+    }
+
+    /// <summary>
+    /// True when the pair has no map and is not a collection pair, so items pass through unchanged.
+    /// Compiles nothing: the identity entry is a trivial delegate.
+    /// </summary>
+    public bool IsIdentityPair<TSource, TDestination>()
+    {
+        var pair = new TypePair(typeof(TSource), typeof(TDestination));
+        if (_pairs.TryGetValue(pair, out var entry)) return entry.IsIdentity;
+        if (typeof(TSource) != typeof(TDestination)) return false;
+        if (GetTypeMap(pair) is not null || ExecutionPlanBuilder.IsCollection(typeof(TSource))) return false;
+        return AddEntry<TSource, TDestination>(pair) is { IsIdentity: true };
+    }
+
+    private PairEntry? AddEntry<TSource, TDestination>(TypePair pair) =>
+        GetOrBuild(_pairs, pair, () => BuildEntry<TSource, TDestination>(pair));
+
+    private PairEntry? BuildEntry<TSource, TDestination>(TypePair pair)
+    {
+        var needsContext = NeedsContext(pair);
+        if (GetTypeMap(pair) is { } typeMap)
+            return new PairEntry(ExecutionPlanBuilder.Build(typeMap, this).Compile(), needsContext, isIdentity: false);
+        return UnmappedPairPlans.TryCreate<TSource, TDestination>(this, needsContext);
+    }
+
+    private PairEntry? GetOrBuild(ConcurrentDictionary<TypePair, PairEntry> cache, TypePair pair, Func<PairEntry?> build)
+    {
+        lock (_compileLock)
         {
-            if (_delegates.ContainsKey(pair)) return;   // already compiled — keep idempotent
-            _delegates[pair] = del;
-            _compileCounts[pair] = (_compileCounts.TryGetValue(pair, out var c) ? c : 0) + 1;
+            if (cache.TryGetValue(pair, out var existing)) return existing;
+            var fresh = build();
+            if (fresh is null) return null;
+            cache[pair] = fresh;
+            if (ReferenceEquals(cache, _pairs) && !fresh.IsIdentity)
+                _compileCounts[pair] = CompileCountFor(pair) + 1;
+            return fresh;
         }
     }
+
+    /// <summary>The mapper for a boxed source of the given runtime type, resolved once per (runtime type, destination).</summary>
+    public IObjectMapper<TDestination> GetObjectMapper<TDestination>(Type runtimeSourceType)
+    {
+        var pair = new TypePair(runtimeSourceType, typeof(TDestination));
+        var mapper = _objectMappers.TryGetValue(pair, out var cached) ? cached : AddObjectMapper<TDestination>(pair);
+        return System.Runtime.CompilerServices.Unsafe.As<IObjectMapper<TDestination>>(mapper);
+    }
+
+    private object AddObjectMapper<TDestination>(TypePair pair) =>
+        _objectMappers.GetOrAdd(pair, static (key, registry) => ObjectMappers.Create<TDestination>(registry, key.Source), this);
 
     private OpenGenericTypeMap? FindMatchingOpenGenericTemplate(TypePair pair)
     {
@@ -171,20 +219,32 @@ internal sealed class MapperRegistry
 
     public bool TryGetUpdateDelegate(TypePair pair, out Delegate? del)
     {
-        lock (_lock)
-        {
-            return _updateDelegates.TryGetValue(pair, out del);
-        }
+        var found = _updatePairs.TryGetValue(pair, out var entry);
+        del = entry?.Mapping;
+        return found;
     }
 
     public Delegate GetOrCompileUpdate(TypePair pair, Func<TypePair, Delegate> compile)
     {
-        lock (_lock)
-        {
-            if (_updateDelegates.TryGetValue(pair, out var existing)) return existing;
-            var fresh = compile(pair);
-            _updateDelegates[pair] = fresh;
-            return fresh;
-        }
+        if (_updatePairs.TryGetValue(pair, out var cached)) return cached.Mapping;
+        return GetOrBuild(_updatePairs, pair, () => new PairEntry(compile(pair), NeedsContext(pair), isIdentity: false))!.Mapping;
+    }
+
+    /// <summary>The cached update-in-place entry for the pair, compiling it on first use.</summary>
+    /// <exception cref="InvalidOperationException">No map is registered for the pair.</exception>
+    public PairEntry GetUpdateEntry<TSource, TDestination>()
+    {
+        var pair = new TypePair(typeof(TSource), typeof(TDestination));
+        return _updatePairs.TryGetValue(pair, out var entry) ? entry : AddUpdateEntry(pair);
+    }
+
+    private PairEntry AddUpdateEntry(TypePair pair) =>
+        GetOrBuild(_updatePairs, pair, () => BuildUpdateEntry(pair))!;
+
+    private PairEntry BuildUpdateEntry(TypePair pair)
+    {
+        var typeMap = GetTypeMap(pair)
+            ?? throw new InvalidOperationException($"No map registered for {pair.Source.Name} -> {pair.Destination.Name}.");
+        return new PairEntry(ExecutionPlanBuilder.BuildUpdate(typeMap, this).Compile(), NeedsContext(pair), isIdentity: false);
     }
 }

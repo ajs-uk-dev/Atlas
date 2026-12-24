@@ -1,4 +1,3 @@
-using System.Reflection;
 using Atlas.Internal;
 
 namespace Atlas;
@@ -20,39 +19,25 @@ internal sealed class Mapper : IMapper
 
     public TDestination Map<TSource, TDestination>(TSource source)
     {
-        var pair = new TypePair(typeof(TSource), typeof(TDestination));
-        var tm = _registry.GetTypeMap(pair);
-        var ctx = tm is { PreserveReferences: true } ? new MappingContext() : null;
-        return MappingInvoker.Invoke<TSource, TDestination>(_registry, source, ctx);
+        if (source is null) return default!;
+
+        var entry = _registry.GetEntry<TSource, TDestination>();
+        return entry.AsMap<TSource, TDestination>()(source, entry.NeedsContext ? new MappingContext() : null);
     }
 
     public TDestination Map<TDestination>(object source)
     {
         if (source is null) return default!;
-        var srcType = source.GetType();
-        // Reflection dispatch — typed overload is the fast path; this one boxes the source.
-        var method = typeof(MappingInvoker)
-            .GetMethod(nameof(MappingInvoker.Invoke), BindingFlags.Public | BindingFlags.Static)!
-            .MakeGenericMethod(srcType, typeof(TDestination));
-        var pair = new TypePair(srcType, typeof(TDestination));
-        var tm = _registry.GetTypeMap(pair);
-        var ctx = tm is { PreserveReferences: true } ? new MappingContext() : null;
-        try
-        {
-            return (TDestination)method.Invoke(null, [_registry, source, ctx])!;
-        }
-        catch (TargetInvocationException tie) when (tie.InnerException is not null)
-        {
-            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(tie.InnerException).Throw();
-            throw; // unreachable — satisfies compiler
-        }
+
+        return _registry.GetObjectMapper<TDestination>(source.GetType()).Map(source);
     }
 
     public void Map<TSource, TDestination>(TSource source, TDestination destination)
     {
-        var pair = new TypePair(typeof(TSource), typeof(TDestination));
-        var tm = _registry.GetTypeMap(pair);
-        var ctx = tm is { PreserveReferences: true } ? new MappingContext() : null;
-        MappingInvoker.InvokeUpdate(_registry, source, ctx, destination);
+        if (source is null) return;
+        if (destination is null) throw new ArgumentNullException(nameof(destination));
+
+        var entry = _registry.GetUpdateEntry<TSource, TDestination>();
+        entry.AsUpdate<TSource, TDestination>()(source, entry.NeedsContext ? new MappingContext() : null, destination);
     }
 }

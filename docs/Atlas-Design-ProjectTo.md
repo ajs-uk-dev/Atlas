@@ -216,7 +216,7 @@ Walk(root, depth=0)
 if diagnostics.Count > 0: throw new AtlasProjectionException(diagnostics)
 
 Walk(pair, depth):
-  if depth >= maxDepth: return       # depth-limited; recursive member becomes default(T)
+  if depth >= maxDepth and registry.GetTypeMap(pair) is not an enum map: return   # depth-limited; recursive member becomes default(T)
   if not visited.Add(pair): return   # already validated this pair on another branch
 
   tm = registry.GetTypeMap(pair)
@@ -228,22 +228,26 @@ Walk(pair, depth):
     diagnostics.Add(pair, "(whole map)", typeMapReason)
     return            # don't recurse into a black-box converter
 
+  if tm is an enum-to-enum map:
+    if it has source values with no resolved destination:
+      diagnostics.Add(pair, "(enum map)", reason)
+    return
+
   for each pm in tm.PropertyMaps where !pm.Ignored:
     if not IsBindingProjectable(pm, out var bindingReason):
       diagnostics.Add(pair, pm.Name, bindingReason)
       continue
 
-    if pm.HasConstant or pm.CustomExpression is not null:
-      continue                           # both are pure expression nodes
+    if pm.HasConstant:
+      continue                           # a pure expression node
 
-    if pm.SourcePath is null:
+    leaf = pm.CustomExpression?.Body.Type ?? pm.SourcePath?.Members[^1].PropertyType
+    if leaf is null:
       diagnostics.Add(pair, pm.Name, "Unmapped — projection requires every destination binding resolved.")
       continue
 
-    leaf = pm.SourcePath.Members[^1].PropertyType
     target = pm.DestinationType
-    if leaf == target or target.IsAssignableFrom(leaf): continue
-    if HasImplicitNumericConversion(leaf, target): continue
+    if ScalarConversion.IsSupported(leaf, target): continue   # identity, assignable, implicit numeric, one-sided nullable
 
     if collection-pair:
       Walk(new TypePair(elementSrc, elementDst), depth + 1); continue
@@ -255,6 +259,8 @@ Walk(pair, depth):
 ```
 
 The validator is **read-only** over the type-map graph. If it returns silently, the builder is guaranteed to succeed (modulo bugs the unit tests will catch).
+
+A `MapFrom` binding is walked by the type of its expression, in the same way as a convention-resolved path. A nested map configured with `ConvertUsing` is therefore rejected whether it is reached by convention or through a `MapFrom` binding (the builder also refuses such a map when it meets one). A registered enum-to-enum map is projected as a nested conditional expression (a SQL `CASE`) using the same per-value rules as in-memory mapping; a map with unresolved source values is rejected here because a projection cannot throw per value, and a projection cannot throw for a source value outside the defined set. A source value outside the defined set projects to the map's `WithFallback` value when one is set, otherwise to the raw numeric value cast to the destination enum (a projection cannot throw). A collection of mapped enums projects element by element. With a registered `E1`→`E2` map, `E1?`→`E2?`, `E1?`→`E2` and `E1`→`E2?` follow in-memory mapping, which uses the default by-value conversion for these shapes (null gives `default`). The validator and builder also accept a `MapFrom` that returns a different collection type whose elements are the same type or convertible (for example `MapFrom(s => s.Items.Select(i => i.Name))` into `List<string>`). Destination collections are built in the same shapes as in-memory mapping: arrays, anything a `List<T>` is assignable to, `ISet<T>` / `IReadOnlySet<T>` as `HashSet<T>`, and concrete types with a public constructor whose single parameter is exactly `IEnumerable<T>`; an `IEnumerable<T>` destination stays a sequence. Any other shape is rejected by projection validation with `AtlasProjectionException`. The enum-map checks (a `ConvertUsing` on the enum map, unresolved values) apply at any nesting depth: the `maxDepth` cut-off does not skip an enum map.
 
 ### 5.3 `ProjectionPlanBuilder` algorithm
 
@@ -284,15 +290,16 @@ BuildBinding(srcExpr, pm, depth, targetType) -> Expression:
     return Expression.Constant(pm.ConstantValue, targetType)
 
   if pm.CustomExpression is not null:
-    return ParameterReplacer.Replace(
+    pathExpr = ParameterReplacer.Replace(
         pm.CustomExpression.Body,
         pm.CustomExpression.Parameters[0],
         srcExpr)
+  else:
+    pathExpr = BuildNullSafePath(srcExpr, pm.SourcePath.Members)
 
-  pathExpr = BuildNullSafePath(srcExpr, pm.SourcePath.Members)
-
-  if HasImplicitNumericConversion(pathExpr.Type, targetType):
-    return Expression.Convert(pathExpr, targetType)
+  converted = ScalarConversion.TryConvert(pathExpr, targetType)
+  if converted is not null:
+    return converted               # numeric widening, T <-> T?; null T? gives default(T)
 
   if collection(pathExpr.Type) and collection(targetType):
     return BuildSelect(pathExpr, elementSrc, elementDst, depth + 1, targetType)
@@ -302,6 +309,8 @@ BuildBinding(srcExpr, pm, depth, targetType) -> Expression:
   # Nested object: a registered TypeMap exists for (pathExpr.Type, targetType).
   # The validator already proved this; the builder looks up and inlines.
   nestedTypeMap = registry.GetTypeMap(new TypePair(pathExpr.Type, targetType))
+  if nestedTypeMap is an enum-to-enum map:
+    return EnumMapProjection.Build(nestedTypeMap, pathExpr)    # nested conditional (SQL CASE)
   if nestedTypeMap is not null:
     return BuildNestedProjection(pathExpr, nestedTypeMap, depth + 1)
 
@@ -312,7 +321,7 @@ BuildNestedProjection(pathExpr, nestedTypeMap, depth):
   nestedParam = Expression.Parameter(nestedTypeMap.SourceType, "n")
   nestedBody = BuildBody(nestedTypeMap, nestedParam, depth)
   inlined = ParameterReplacer.Replace(nestedBody, nestedParam, pathExpr)
-  if pathExpr.Type.IsClass:
+  if not pathExpr.Type.IsValueType:
     return Expression.Condition(
       Expression.ReferenceEqual(pathExpr, Expression.Constant(null, pathExpr.Type)),
       Expression.Default(nestedTypeMap.DestinationType),

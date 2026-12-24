@@ -17,11 +17,13 @@ internal static class TransformerResolver
 
         foreach (var tm in typeMaps)
         {
+            var profileLookup = tm.OriginatingProfile?.ValueTransformers.AllTransformers;
+
             // Collect every destination type referenced by ANY scope for this TypeMap.
             var allTypes = new HashSet<Type>();
             foreach (var t in globalLookup.Keys) allTypes.Add(t);
-            if (tm.OriginatingProfile is { } profile)
-                foreach (var t in profile.ValueTransformers.AllTransformers.Keys) allTypes.Add(t);
+            if (profileLookup is not null)
+                foreach (var t in profileLookup.Keys) allTypes.Add(t);
             foreach (var t in tm.TypeMapTransformers.Keys) allTypes.Add(t);
 
             foreach (var destType in allTypes)
@@ -32,8 +34,7 @@ internal static class TransformerResolver
                 if (globalLookup.TryGetValue(destType, out var g))
                     composed.AddRange(g);
 
-                if (tm.OriginatingProfile is { } prof
-                    && prof.ValueTransformers.AllTransformers.TryGetValue(destType, out var p))
+                if (profileLookup is not null && profileLookup.TryGetValue(destType, out var p))
                     composed.AddRange(p);
 
                 if (tm.TypeMapTransformers.TryGetValue(destType, out var t))

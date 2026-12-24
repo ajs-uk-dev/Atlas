@@ -10,7 +10,7 @@ This document specifies Atlas's thirteenth post-MVP feature: **expression transl
 
 ## Architecture summary (the bird's-eye view)
 
-Atlas v2 #13 adds **expression translation** as a parallel front-end to the existing `Atlas.Projections.ProjectTo`. Two layers: a translation engine (`Atlas.Projections.Internal.ExpressionTranslator`) that walks `Expression<Func<TDest, TResult>>` and produces `Expression<Func<TSrc, TResult>>` by substituting destination-typed member accesses with the source expressions Atlas's typemaps already record (`PropertyMap.SourcePath`, `PropertyMap.CustomExpression`), and a thin wrapper (`Atlas.Projections.UseAsDataSourceExtensions` + an internal `UseAsDataSourceQueryable<TSrc, TDst>`) that intercepts predicate/ordering/paging operators and applies translated lambdas to the underlying `IQueryable<TSrc>`. Enumeration delegates to the existing `ProjectTo<TDest>` for the final source→destination shape. Cached per `(TypePair, lambda-reference-identity)` using PR #11's `RefEqComparer` pattern.
+Atlas v2 #13 adds **expression translation** as a parallel front-end to the existing `Atlas.Projections.ProjectTo`. Two layers: a translation engine (`Atlas.Projections.Internal.ExpressionTranslator`) that walks `Expression<Func<TDest, TResult>>` and produces `Expression<Func<TSrc, TResult>>` by substituting destination-typed member accesses with the source expressions Atlas's typemaps already record (`PropertyMap.SourcePath`, `PropertyMap.CustomExpression`), and a thin wrapper (`Atlas.Projections.UseAsDataSourceExtensions` + an internal `UseAsDataSourceQueryable<TSrc, TDst>`) that intercepts predicate/ordering/paging operators and applies translated lambdas to the underlying `IQueryable<TSrc>`. Enumeration delegates to the existing `ProjectTo<TDest>` for the final source→destination shape. Cached per `(TypePair, lambda-reference-identity)`, with entries held weakly against the lambda (`ConditionalWeakTable`).
 
 **Operator surface (v1):** `Where`, `OrderBy`, `OrderByDescending`, `ThenBy`, `ThenByDescending`, `Skip`, `Take`, plus terminal predicate operators (`Any`, `All`, `Count(predicate)`, `First[OrDefault](predicate)`, `Single[OrDefault](predicate)`, `Last[OrDefault](predicate)`).
 
@@ -170,7 +170,7 @@ The wrapper could implement `IQueryProvider` and lazily build a translated expre
 
 - **Eager translation gives clean error sites.** Per Q5 → C: if a user writes `.Where(d => d.IgnoredMember > 0)`, the throw fires at the `.Where(...)` call line, not buried inside an enumeration triggered by `.ToList()`. The stack trace points to the offending operator. Lazy translation hides this.
 - **No need for a full `IQueryable<TDest>` shim.** The wrapper exposes a finite operator surface (per Q2 → A); implementing `IQueryProvider` would force support for the full `IQueryable` LINQ API, including operators we explicitly don't translate (`Select`, `GroupBy`, `Join`, etc.). Better to fail at compile time (operator not exposed) than at runtime (operator throws or produces incorrect SQL).
-- **Caching is straightforward.** Eager translation per call paired with `ConcurrentDictionary` cache covers the common case (`static readonly Expression<>`) without the complexity of analyzing the lazy-built tree to find cacheable subtrees.
+- **Caching is straightforward.** Eager translation per call paired with a cache keyed weakly on the lambda covers the common case (`static readonly Expression<>`) without the complexity of analyzing the lazy-built tree to find cacheable subtrees.
 - **Composition with the underlying `IQueryable<TSource>` is direct.** Each operator translates the destination-typed lambda, applies the underlying source-typed operator (`_underlying.Where(translated)`), wraps the result. No expression-tree post-processing.
 
 The architectural consequence: the implementer must NOT introduce `IQueryProvider`, `IQueryable<TDest>` shim, or lazy translation. Every operator call eagerly translates and produces a fresh wrapper instance.
@@ -458,29 +458,20 @@ internal static class TranslationPlanCacheRegistry
 
 internal sealed class TranslationPlanCache
 {
-    private readonly ConcurrentDictionary<CacheKey, LambdaExpression> _cache = new();
+    private readonly ConditionalWeakTable<LambdaExpression, ConcurrentDictionary<TypePair, LambdaExpression>> _cache = new();
 
     public LambdaExpression GetOrTranslate(
         TypePair pair,
         LambdaExpression destLambda,
         Func<LambdaExpression> factory)
     {
-        var key = new CacheKey(pair, destLambda);
-        return _cache.GetOrAdd(key, _ => factory());
-    }
-
-    private readonly record struct CacheKey(TypePair Pair, LambdaExpression Lambda)
-    {
-        public bool Equals(CacheKey other) =>
-            Pair.Equals(other.Pair) && ReferenceEquals(Lambda, other.Lambda);
-
-        public override int GetHashCode() =>
-            HashCode.Combine(Pair, RuntimeHelpers.GetHashCode(Lambda));
+        var perLambda = _cache.GetOrCreateValue(destLambda);
+        return perLambda.GetOrAdd(pair, _ => factory());
     }
 }
 ```
 
-The `ReferenceEquals` + `RuntimeHelpers.GetHashCode` cache key captures **lambda-instance identity**, not structural equality. Catches the realistic hot path of `static readonly Expression<Func<OrderDto, bool>> ActiveFilter = d => d.Active;` referenced from many call sites; misses freshly-constructed lambdas (which is fine — they translate once and don't need a cache).
+The entries are keyed weakly on the destination lambda's **reference identity** (`ConditionalWeakTable` compares keys by reference), then by `TypePair`. This catches the realistic hot path of `static readonly Expression<Func<OrderDto, bool>> ActiveFilter = d => d.Active;` referenced from many call sites; it misses freshly-constructed lambdas (which is fine — they translate once and don't need a cache). An entry lives only as long as its lambda, so inline lambdas and the variables they capture stay collectable and the cache does not grow without bound.
 
 `ConditionalWeakTable<MapperConfiguration, TranslationPlanCache>` ensures the cache lives as long as its owning configuration and is GC'd alongside it, matching `ProjectionPlanCacheRegistry`'s lifecycle.
 
@@ -595,7 +586,8 @@ input: MemberExpression node (e.g., d.Customer.Name)
               SourcePath nor CustomExpression; cannot translate").
      
      f. Determine next-step typePair:
-        - If this is the LAST member in the spine: we're done; result is newSrcExpr.
+        - If this is the LAST member in the spine: we're done; result is newSrcExpr, converted
+          to the destination member's type when the types differ.
         - If there's a next member (m_next): the next member access is on a destination type
           (pm.DestinationProperty.PropertyType), and its translation requires the (newSrcType,
           pm.DestinationProperty.PropertyType) TypeMap. Set:
@@ -604,6 +596,8 @@ input: MemberExpression node (e.g., d.Customer.Name)
    
    Return newSrcExpr (after the final iteration).
 ```
+
+The implementation differs from this pseudocode in one respect. When a source type and a destination member type differ (`int` to `long`, `int?` to `int`, and so on), the resolved source expression is converted to the destination member's type (`ScalarConversion`; a null `T?` gives `default(T)`), and a registered enum-to-enum map is translated to a conditional expression. When a member other than the last has no registered map for the next pair, the converted value is used as the receiver and the remaining members are applied to it, so `d => d.Name.Length` is translated instead of rejected.
 
 ### 5.4 `VisitMethodCall` — defensive detection of inner-lambda gap
 
@@ -800,26 +794,19 @@ Compare to PR #12's `AttributeScanner`, which had to do the reflection dance bec
 
 ### 6.4 The cache key uses lambda reference identity
 
-The translation cache stores `LambdaExpression` (untyped), keyed on `(TypePair, RuntimeHelpers.GetHashCode(lambda))`. Per Q5 → C: the cache catches `static readonly` lambdas reused across call sites; freshly-constructed lambdas miss the cache (and translate once each).
+The translation cache stores `LambdaExpression` (untyped), keyed weakly on the destination lambda's reference identity and then on the `TypePair`. Per Q5 → C: the cache catches `static readonly` lambdas reused across call sites; freshly-constructed lambdas miss the cache (and translate once each).
 
 ```csharp
-private readonly record struct CacheKey(TypePair Pair, LambdaExpression Lambda)
-{
-    public bool Equals(CacheKey other) =>
-        Pair.Equals(other.Pair) && ReferenceEquals(Lambda, other.Lambda);
-
-    public override int GetHashCode() =>
-        HashCode.Combine(Pair, RuntimeHelpers.GetHashCode(Lambda));
-}
+private readonly ConditionalWeakTable<LambdaExpression, ConcurrentDictionary<TypePair, LambdaExpression>> _cache = new();
 ```
 
-`record struct` for value semantics on the dictionary lookup; `ReferenceEquals` for the lambda comparison defeats user-defined `Expression<>.Equals` overrides (none exist today — `Expression<TDelegate>` inherits `object.Equals` reference-equality — but the explicit guard is consistent with PR #11's `MappingContext.RefEqComparer` defense-in-depth).
+`ConditionalWeakTable` compares keys by reference, which defeats user-defined `Expression<>.Equals` overrides (none exist today — `Expression<TDelegate>` inherits `object.Equals` reference-equality). It also ties each entry to its lambda: when the lambda is collected, the entry goes with it.
 
 ### 6.5 Performance posture
 
 - **Translation runs at operator call site** — not on the hot path (LINQ enumeration). Each call: one cache lookup, optional one `Translate` invocation. Translation cost is `O(expression-tree-size)` × small constant for the visitor walk + `PropertyMap` lookups. For a typical predicate (~10-20 expression nodes), translation completes in microseconds.
 
-- **Cache hit cost** is one `ConcurrentDictionary` lookup + `RuntimeHelpers.GetHashCode` call (~10-20 ns). Negligible.
+- **Cache hit cost** is one `ConditionalWeakTable` lookup + one `ConcurrentDictionary` lookup (~10-20 ns). Negligible.
 
 - **Cache miss cost** is one translation (microseconds) + dictionary insert. Amortizes to free if the same lambda is reused.
 
@@ -932,7 +919,7 @@ A user who needs derived-type predicates can use `Where(d => d is OnlineOrderDto
 
 ### 8.3 #3 Enum surface
 
-**Status: works.** Enum → enum mappings produce a `PropertyMap.CustomExpression` (or `SourcePath` for ByValue identity) that the translator inlines. Predicates against enum-typed destination members translate to predicates against the equivalently-typed source members. Per-value overrides (e.g., `MapValue(Source.X, Dest.Y)`) generate a `Switch` expression in the CustomExpression that translates correctly via `ParameterReplacer`.
+**Status: works.** A registered enum → enum map is translated to a nested conditional expression (a SQL `CASE`) by `EnumMapProjection`, using the same per-value rules (`MapValue`, `Ignore`, strategy, fallback) as in-memory mapping. A map with unresolved source values is rejected, because a projection cannot throw per value. A source value outside the defined set projects to the map's `WithFallback` value when one is set, otherwise to the raw numeric value cast to the destination enum (a projection cannot throw). A collection of mapped enums projects element by element. With a registered `E1`→`E2` map, `E1?`→`E2?`, `E1?`→`E2` and `E1`→`E2?` follow in-memory mapping, which uses the default by-value conversion for these shapes (null gives `default`). Predicates against enum-typed destination members translate to predicates against the equivalently-typed source members.
 
 ### 8.4 #4 Reverse mapping (`ReverseMap`)
 
@@ -1151,7 +1138,7 @@ If the user has somehow registered `(Order, int)` (unusual but legal — `cfg.Cr
 
 The wrapper is immutable (each operator returns a new instance). The underlying `IQueryable<TSource>` is captured by reference; the user is responsible for the underlying provider's thread-safety semantics (EF Core's `DbContext` is NOT thread-safe; the user's responsibility to keep wrapper usage within one DbContext-scoped lifetime).
 
-The translation cache is `ConcurrentDictionary` — thread-safe. Multiple threads translating the same lambda concurrently MAY both execute the factory (standard `GetOrAdd` race); the second result is discarded. Wasted work is bounded; no correctness issue.
+The translation cache is a `ConditionalWeakTable` of `ConcurrentDictionary` instances — thread-safe. Multiple threads translating the same lambda concurrently MAY both execute the factory (standard `GetOrAdd` race); the second result is discarded. Wasted work is bounded; no correctness issue.
 
 ### 10.14 Multiple `UseAsDataSource` calls on the same source
 
@@ -1465,13 +1452,12 @@ Honest accounting of what could bite, what's deferred, and what the implementer 
 2. Suggest the workaround: `query.OfType<DerivedSrc>().UseAsDataSource(cfg).For<DerivedDto>()` — the user explicitly downcasts and wraps the derived source.
 3. v3 work: extend the visitor to detect `is`/`as`-checks against derived destination types and route to the corresponding derived TypeMap. Significant work; deferred.
 
-**R4 — Cache memory growth on freshly-constructed lambdas.** Q5 → C: cache key uses `RuntimeHelpers.GetHashCode(lambda)` (reference identity). A user who builds a fresh `Expression<...>` per request via `Expression.Lambda(...)` will miss the cache every time AND fill the cache with one entry per request.
+**R4 — Cache memory growth on freshly-constructed lambdas.** Q5 → C: the cache is keyed on the lambda's reference identity. A user who builds a fresh `Expression<...>` per request via `Expression.Lambda(...)` will miss the cache every time. The entries are held weakly against the lambda, so each one is released when its lambda is collected; the cache does not grow without bound.
 
 **Mitigation:**
 1. The cache uses `ConditionalWeakTable<MapperConfiguration, TranslationPlanCache>` — when the configuration is collected, the cache goes with it. In typical DI usage, the configuration is singleton; the cache lives as long as the application.
-2. The cache itself is a `ConcurrentDictionary` — unbounded growth IS possible if the user builds millions of unique lambda instances. Document the gotcha.
-3. v3 work: add an opt-in size-bounded cache (LRU eviction); or expose `TranslationPlanCacheOptions { MaxSize = N }`. Not in v1 — the realistic memory pressure is bounded by the application's distinct-lambda count (typically tens, not millions).
-4. Document in §13 of the README: "The translation cache is keyed on lambda reference identity. Reuse `static readonly Expression<>` lambdas where possible to maximize cache hits."
+2. Inside the cache, `ConditionalWeakTable<LambdaExpression, ...>` keys each entry on the lambda, so an entry dies with its lambda. A lambda that something else keeps alive (for example one stored in a static field) keeps its entry.
+3. Document in §13 of the README: "The translation cache is keyed on lambda reference identity. Reuse `static readonly Expression<>` lambdas where possible to maximize cache hits."
 
 **R5 — Translation-time error overhead on hot paths.** Phase 1 + Phase 2 checks run on EVERY operator call. If the user calls `.Where(...)` 10,000 times in a loop with the same predicate, the cache catches the translation but Phase 1 + Phase 2 still run.
 
@@ -1485,7 +1471,7 @@ Honest accounting of what could bite, what's deferred, and what the implementer 
 1. The `AsQueryable()` escape hatch is documented prominently. Users get the wrapper for what it's good at (filtering/sorting in DTO terms) and bypass it cleanly for shape-changing operations.
 2. v2 work: add `Select<TResult>(Expression<Func<TDest, TResult>>)`. Requires the visitor to handle anonymous-typed projections AND the wrapper's chain to track per-step destination type. Real complexity; defer.
 
-**R7 — Translation cache key collisions.** Two distinct lambdas with identical structure but different runtime hash codes will be cached separately. Two distinct lambdas with the SAME `RuntimeHelpers.GetHashCode` (random hash collision) AND the same `(TypePair)` will share a cache slot — but `ReferenceEquals` in `Equals` rejects the false-positive lookup, so the second lambda just translates again (correct behavior). No correctness risk.
+**R7 — Translation cache key collisions.** Two distinct lambdas with identical structure are separate keys and are cached separately. The key is the lambda reference itself, so there is no hash collision to guard against and no correctness risk.
 
 ### 12.2 Open questions to flag for the implementer
 
@@ -1651,7 +1637,8 @@ The test layout mirrors v2 feature precedent. xUnit v3 with plain `Assert.X()` o
 - Cache scoped per `MapperConfiguration`: same lambda + two configs → two translations
 - Cache survives `MapperConfiguration` lifetime via `ConditionalWeakTable`
 - Concurrent translation: safe (no exception, possibly redundant work)
-- Cache key uses `RuntimeHelpers.GetHashCode` (verify by mocking equal-but-distinct lambdas)
+- Cache key is the lambda reference (verify with equal-but-distinct lambdas)
+- An entry is released when its lambda is collected
 
 **5. `tests/Atlas.Projections.Tests/UseAsDataSourceCompatibilityTests.cs`** — interaction with other v2 features (~10 tests):
 - Attribute-declared TypeMap works through wrapper (`[AutoMap]`)
@@ -1731,14 +1718,12 @@ UseAsDataSourceQueryable<Order, OrderDto>.Where(predicate):
   pair = (Order, OrderDto)
   
   cache = TranslationPlanCacheRegistry.For(mapperConfig)
-  cacheKey = (pair, RuntimeHelpers.GetHashCode(predicate))
-  
   cache.GetOrTranslate(pair, predicate, factory):
     miss (first call)
     factory():
       ExpressionTranslator.Translate(_registry, pair, predicate)  // see 15.3
       return rewritten lambda
-    cache.TryAdd(cacheKey, rewritten)
+    store rewritten under (predicate, pair)
     return rewritten
   
   translated = (Expression<Func<Order, bool>>)rewritten

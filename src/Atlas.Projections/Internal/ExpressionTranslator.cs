@@ -164,7 +164,11 @@ internal static class ExpressionTranslator
                 return base.VisitMember(node);
             }
 
-            // Walk the spine left-to-right, threading (currentSrcExpr, currentTypePair).
+            return RewriteSpine(spine);
+        }
+
+        private Expression RewriteSpine(IReadOnlyList<MemberInfo> spine)
+        {
             Expression currentSrcExpr = _srcParam;
             TypePair currentPair = _rootPair;
 
@@ -173,27 +177,56 @@ internal static class ExpressionTranslator
                 var memberName = spine[i].Name;
                 var pm = LookupPropertyMap(currentPair, memberName);
                 var resolved = BuildSourceExpression(pm, currentSrcExpr);
+                var memberType = GetMemberType(spine[i]);
 
                 if (i == spine.Count - 1)
-                {
-                    // Last member; return the resolved expression.
-                    return resolved;
-                }
+                    return ToDestinationType(resolved, memberType);
 
-                // More members to walk. Determine the next typepair from the resolved
-                // source expression's type and the destination property's declared type.
                 if (pm.DestinationProperty is null)
                     throw Reject(currentPair.Source, currentPair.Destination, memberName,
                         $"destination member '{currentPair.Destination.Name}.{memberName}' has no " +
                         "DestinationProperty (constructor-only mapping cannot be walked through nested chains).");
 
+                var nextPair = new TypePair(resolved.Type, pm.DestinationProperty.PropertyType);
+                if (_registry.GetTypeMap(nextPair) is null)
+                {
+                    var converted = ToDestinationType(resolved, memberType);
+                    if (converted.Type == memberType)
+                        return ApplyRemainingMembers(converted, spine, i + 1);
+                }
+
                 currentSrcExpr = resolved;
-                currentPair = new TypePair(resolved.Type, pm.DestinationProperty.PropertyType);
+                currentPair = nextPair;
             }
 
-            // Unreachable: spine has at least one member (otherwise we wouldn't be in VisitMember).
             throw new InvalidOperationException("Unreachable: spine was empty.");
         }
+
+        private static Expression ApplyRemainingMembers(Expression receiver, IReadOnlyList<MemberInfo> spine, int from)
+        {
+            var current = receiver;
+            for (var i = from; i < spine.Count; i++)
+                current = Expression.MakeMemberAccess(current, spine[i]);
+            return current;
+        }
+
+        private Expression ToDestinationType(Expression resolved, Type destinationType)
+        {
+            var converted = ScalarConversion.TryConvert(resolved, destinationType);
+            if (converted is not null) return converted;
+
+            var enumMap = _registry.GetTypeMap(new TypePair(resolved.Type, destinationType));
+            return enumMap is not null && EnumMapProjection.IsEnumMap(enumMap)
+                ? EnumMapProjection.Build(enumMap, resolved)
+                : resolved;
+        }
+
+        private static Type GetMemberType(MemberInfo member) => member switch
+        {
+            PropertyInfo property => property.PropertyType,
+            FieldInfo field => field.FieldType,
+            _ => throw new NotSupportedException($"Member kind '{member.MemberType}' cannot be translated."),
+        };
 
         private PropertyMap LookupPropertyMap(TypePair pair, string memberName)
         {

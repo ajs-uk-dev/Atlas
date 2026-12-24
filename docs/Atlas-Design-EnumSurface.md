@@ -23,7 +23,7 @@
 - **`ByValueCheckDefined` strategy.** Made redundant by Atlas's "throw on unmatched everywhere" default — Mapperly ships this strategy because their default is silent cast; we don't have that problem.
 - **Destination-side strict validation.** Source-side covers the 90% case; dest-side fires on legitimate "dest enum has new values v1 source can't produce yet" scenarios. Defer.
 - **`[Flags]` enum combination mapping.** The §6 algorithm only iterates single-bit defined values via `Enum.GetValues`. Combination-of-flags requires explicit per-combination `MapValue` declarations (which already work).
-- **`Atlas.Projections` enum behavior.** Whatever the LINQ provider natively does. ProjectTo's auto-conversion of enum properties is a function of the provider's `Enum.Parse` / cast support, not Atlas. Out of scope.
+- **`Atlas.Projections` enum behavior.** `ProjectTo` translates a registered enum→enum map into a nested conditional expression (a SQL `CASE`) using the same `EnumResolver` per-value rules as the in-memory switch (`EnumMapProjection`). A map with unresolved source values (resolution would throw) is rejected by projection validation, because a conditional cannot throw per value; for the same reason an enum value outside the defined set cannot throw in a projection. A source value outside the defined set projects to the map's `WithFallback` value when one is set, otherwise to the raw numeric value cast to the destination enum (a projection cannot throw). A collection of mapped enums projects element by element. With a registered `E1`→`E2` map, `E1?`→`E2?`, `E1?`→`E2` and `E1`→`E2?` follow in-memory mapping, which uses the default by-value conversion for these shapes (null gives `default`). Auto-conversion of enum properties with no registered map is still a function of the provider's own enum and cast support.
 
 ---
 
@@ -66,8 +66,8 @@
 │    property-level enum auto-conversion when no             │
 │    typemap is registered):                                 │
 │      enum→enum  → switch with default ByValue              │
-│      enum→string → Enum.GetName                            │
-│      string→enum → Dictionary<string,T> lookup             │
+│      enum→string → compiled switch over defined names      │
+│      string→enum → typed Dictionary<string,T> lookup       │
 │      enum↔numeric → Expression.Convert                     │
 └────────────────────────────────────────────────────────────┘
 ```
@@ -328,8 +328,9 @@ internal static class EnumConversions
 
     // For enum→enum: builds a switch expression equivalent to BuildEnumLambda's body
     //   with default ByValue strategy and no overrides.
-    // For enum→string: Expression.Call(typeof(Enum).GetMethod("GetName", ...), Constant(srcType), Convert(src, object))
-    // For string→enum: Dictionary<string, dstEnum> lookup precomputed and embedded as Constant
+    // For enum→string: Expression.Switch over the defined values, one constant name per case (null for an undefined value)
+    // For string→enum: typed Dictionary<string, dstEnum> lookup precomputed and embedded as Constant; a null string
+    //   gives null for a nullable enum destination and throws for a non-nullable one
     // For enum↔underlying numeric: Expression.Convert
     public static Expression BuildConversion(
         Expression srcExpr,
@@ -466,8 +467,8 @@ Routes through `EnumConversions.BuildConversion` from `ConventionEngine`'s prope
 | Source type | Dest type | Generated expression |
 |---|---|---|
 | `EnumA` | `EnumB` | Same switch as §7.2 with default ByValue, no overrides |
-| `EnumA` | `string` | `Enum.GetName(typeof(EnumA), src)` — returns `null` for undefined casts |
-| `string` | `EnumB` | `precomputedDict.TryGetValue(src, out var v) ? v : throw new AtlasMappingException(...)` |
+| `EnumA` | `string` | Compiled `Expression.Switch` over the defined values, one name constant per case — returns `null` for undefined casts |
+| `string` | `EnumB` | `precomputedDict.TryGetValue(src, out var v) ? v : throw new AtlasMappingException(...)`; a null string throws, except that a nullable `EnumB?` destination gets `null` |
 | `EnumA` | underlying numeric | `Expression.Convert(src, underlyingType)` |
 | underlying numeric | `EnumA` | `Expression.Convert(src, enumType)` |
 

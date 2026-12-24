@@ -68,6 +68,7 @@ internal static class ConfigurationValidator
                 .Select(p => p.DestinationPath![0].Name),
             StringComparer.Ordinal);
 
+        var validated = new HashSet<PropertyMap>();
         foreach (var prop in GetWritableProperties(tm.DestinationType))
         {
             var pm = tm.PropertyMaps.FirstOrDefault(p =>
@@ -85,26 +86,65 @@ internal static class ConfigurationValidator
                 continue;
             }
 
-            if (!pm.IsResolved)
-            {
-                if (coveredTopIntermediates.Contains(prop.Name)) continue;
-                errors.Add(new ConfigurationError(
-                    tm.SourceType, tm.DestinationType, prop.Name,
-                    "Destination member is unmapped (no source path, constant, or Ignore)."));
-                continue;
-            }
-
-            if (pm.SourcePath is not null)
-            {
-                var srcType = pm.SourcePath.Members[^1].PropertyType;
-                if (!IsAssignmentLegal(srcType, prop.PropertyType, registry))
-                {
-                    errors.Add(new ConfigurationError(
-                        tm.SourceType, tm.DestinationType, prop.Name,
-                        $"No registered map or implicit conversion from {srcType.Name} to {prop.PropertyType.Name}."));
-                }
-            }
+            validated.Add(pm);
+            ValidateBinding(tm, pm, prop.Name, prop.PropertyType, coveredTopIntermediates, registry, errors);
         }
+
+        ValidateConstructorParameters(tm, validated, coveredTopIntermediates, registry, errors);
+    }
+
+    private static void ValidateBinding(
+        TypeMap tm,
+        PropertyMap pm,
+        string memberName,
+        Type memberType,
+        ISet<string> coveredTopIntermediates,
+        MapperRegistry registry,
+        List<ConfigurationError> errors)
+    {
+        if (!pm.IsResolved)
+        {
+            if (coveredTopIntermediates.Contains(memberName)) return;
+            errors.Add(new ConfigurationError(
+                tm.SourceType, tm.DestinationType, memberName,
+                "Destination member is unmapped (no source path, constant, or Ignore)."));
+            return;
+        }
+
+        if (pm.Ignored || pm.HasConstant) return;
+        var srcType = ResolveSourceMemberType(pm);
+        if (srcType is null || IsAssignmentLegal(srcType, memberType, registry)) return;
+        errors.Add(new ConfigurationError(
+            tm.SourceType, tm.DestinationType, memberName, DescribeIllegalAssignment(srcType, memberType)));
+    }
+
+    private static void ValidateConstructorParameters(
+        TypeMap tm,
+        ISet<PropertyMap> validated,
+        ISet<string> coveredTopIntermediates,
+        MapperRegistry registry,
+        List<ConfigurationError> errors)
+    {
+        var ctor = SelectConstructorUsedByPlan(tm.DestinationType);
+        if (ctor is null) return;
+
+        foreach (var param in ctor.GetParameters())
+        {
+            var pm = tm.PropertyMaps.FirstOrDefault(p =>
+                p.DestinationCtorParameter is not null
+                && string.Equals(p.Name, param.Name, StringComparison.OrdinalIgnoreCase));
+            if (pm is null || validated.Contains(pm)) continue;
+            if (!pm.IsResolved && param.HasDefaultValue) continue;
+            ValidateBinding(tm, pm, pm.Name, param.ParameterType, coveredTopIntermediates, registry, errors);
+        }
+    }
+
+    internal static ConstructorInfo? SelectConstructorUsedByPlan(Type destinationType)
+    {
+        if (destinationType.GetConstructor(Type.EmptyTypes) is { IsPublic: true }) return null;
+        return destinationType.GetConstructors(BindingFlags.Public | BindingFlags.Instance)
+            .OrderByDescending(c => c.GetParameters().Length)
+            .FirstOrDefault();
     }
 
     private static void ValidateSource(TypeMap tm, MapperRegistry registry, List<ConfigurationError> errors)
@@ -114,6 +154,8 @@ internal static class ConfigurationValidator
         {
             if (pm.SourcePath is { Members.Count: > 0 } sp)
                 consumed.Add(sp.Members[0].Name);
+            if (pm.CustomExpression is not null && SourceMemberUsage.Collect(pm.CustomExpression, consumed))
+                return;
         }
 
         foreach (var prop in GetReadableProperties(tm.SourceType))
@@ -129,10 +171,41 @@ internal static class ConfigurationValidator
     {
         if (dst.IsAssignableFrom(src)) return true;
         if (NumericConversions.HasImplicitConversion(src, dst)) return true;
+        if (NullableConversions.IsConvertible(src, dst)) return true;
         if (EnumConversions.HasImplicitConversion(src, dst)) return true;
         if (registry.GetTypeMap(new TypePair(src, dst)) is not null) return true;
-        if (IsEnumerable(src) && IsEnumerable(dst)) return true;
-        return false;
+        return IsCollectionMappingLegal(src, dst, registry);
+    }
+
+    private static bool IsCollectionPair(Type src, Type dst) =>
+        ExecutionPlanBuilder.IsCollection(src) && ExecutionPlanBuilder.IsCollection(dst);
+
+    private static bool IsCollectionMappingLegal(Type src, Type dst, MapperRegistry registry)
+    {
+        if (!IsCollectionPair(src, dst) || !CollectionDestinations.CanBuild(dst)) return false;
+        var srcElement = ExecutionPlanBuilder.GetEnumerableElementType(src);
+        var dstElement = ExecutionPlanBuilder.GetEnumerableElementType(dst);
+        return srcElement is not null && dstElement is not null && IsElementMappingLegal(srcElement, dstElement, registry);
+    }
+
+    private static bool IsElementMappingLegal(Type src, Type dst, MapperRegistry registry) =>
+        src == dst
+        || registry.GetTypeMap(new TypePair(src, dst)) is not null
+        || IsCollectionMappingLegal(src, dst, registry);
+
+    private static string DescribeIllegalAssignment(Type src, Type dst)
+    {
+        if (!IsCollectionPair(src, dst))
+            return $"No registered map or implicit conversion from {src.Name} to {dst.Name}.";
+
+        var srcElement = ExecutionPlanBuilder.GetEnumerableElementType(src);
+        var dstElement = ExecutionPlanBuilder.GetEnumerableElementType(dst);
+        if (srcElement is null || dstElement is null || !CollectionDestinations.CanBuild(dst))
+            return CollectionDestinations.UnsupportedMessage(src, dst);
+
+        return IsCollectionPair(srcElement, dstElement)
+            ? DescribeIllegalAssignment(srcElement, dstElement)
+            : $"No registered map from collection element {srcElement.Name} to {dstElement.Name}.";
     }
 
     private static IEnumerable<PropertyInfo> GetWritableProperties(Type t) =>
@@ -142,9 +215,6 @@ internal static class ConfigurationValidator
     private static IEnumerable<PropertyInfo> GetReadableProperties(Type t) =>
         t.GetProperties(BindingFlags.Public | BindingFlags.Instance)
             .Where(p => p.GetMethod is { IsPublic: true } && p.GetIndexParameters().Length == 0);
-
-    private static bool IsEnumerable(Type t) =>
-        t != typeof(string) && typeof(System.Collections.IEnumerable).IsAssignableFrom(t);
 
     private static void ValidateEnum(TypeMap tm, List<ConfigurationError> errors)
     {

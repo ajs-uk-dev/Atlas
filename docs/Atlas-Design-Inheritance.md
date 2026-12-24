@@ -178,7 +178,7 @@ internal sealed class PropertyMap
 }
 ```
 
-`MappingExpression.ForMember` / `ForCtorParam` set `IsExplicit = true` on the binding they create or modify. `ConventionEngine` leaves `IsExplicit = false`.
+`MappingExpression.ForMember` / `ForCtorParam` / `ForPath` set `IsExplicit = true` on the binding they create or modify. `ConventionEngine` leaves `IsExplicit = false`.
 
 ### 5.3 `MapperConfiguration` ctor — new pass
 
@@ -249,7 +249,7 @@ input: typeMaps: List<TypeMap>, pairIndex: Dictionary<TypePair, TypeMap>
      tm.IncludedDerived.Sort(MostDerivedFirstComparer)
 ```
 
-**`MostDerivedFirstComparer`**: for two `TypePair`s `a` and `b`, `a` precedes `b` iff `b.Source.IsAssignableFrom(a.Source)` (a is more derived). Two unrelated derived types compare equal — their relative order is arbitrary but stable.
+The implementation (`InheritanceMerger.SortMostDerivedFirst`) has no `MostDerivedFirstComparer` type. It produces a stable topological order: repeatedly it takes the first remaining pair for which no other remaining pair has a source type that derives from (or implements) its source type. A derived type therefore always precedes its bases, whatever the number of included maps; apart from that, registration order is kept.
 
 **TopologicalSort**: sorts so that for every edge `derived.IncludedBases → base`, the base appears before the derived in the result. Standard Kahn's algorithm. Cycles are impossible by C# type-system construction (`A : B : A` would be a compile error), so no cycle handling needed.
 
@@ -282,6 +282,8 @@ For each basePm in baseTm.PropertyMaps:
 
 `OverwriteWithBase` copies the same fields onto an existing `derivedPm` in place, preserving `derivedPm.DestinationProperty`.
 
+The pseudocode matches properties by name only. The implementation also merges `ForCtorParam` bindings (matched to the derived constructor's parameter by name, case-insensitively) and `ForPath` bindings (the path is rebuilt against the derived destination type, and the binding is skipped when a step is missing). The derived map's own explicit configuration wins in each case. An inherited `ForPath` is skipped when the derived map has configured an explicit binding of its own on the same path, on a prefix of it (including its top member) or on a longer path under it; bindings the derived map itself received by inheritance do not block it. An inherited `ForCtorParam` is matched against the constructor the plan uses for the derived type (`ConfigurationValidator.SelectConstructorUsedByPlan`) and otherwise applies to the derived type's writable property of the same name; in that fallback it never replaces an explicit property binding (inherited constructor bindings are merged after property bindings). Hooks are not merged by `MergeBaseConfig`: `InheritanceMerger.InheritHooks` gives each derived map the hooks of all its ancestors in one pass, each hook object once however many include paths lead to the map (base-first for `BeforeMap`, nearest-first for `AfterMap`). A hook registered twice on purpose on one map is two hook objects and still runs twice.
+
 ### 6.3 Why convention-resolved base config doesn't propagate
 
 If Animal has `Name` resolved by convention (no explicit `ForMember`), and Dog also has `Name`, Dog's convention will independently resolve `Name` against its own type. Propagating the base's convention path would be redundant and could introduce subtle wrongness (e.g. if Dog's source has a different naming convention, the inherited path would point at the wrong member).
@@ -312,8 +314,9 @@ Build(typeMap, registry) -> LambdaExpression:
   srcParam = baseBody.Parameters[0]
   Expression body = InvokeLambdaInline(baseBody, srcParam)   // the fall-through
 
-  // IncludedDerived is already sorted most-derived-first by InheritanceMerger.
-  for derivedPair in typeMap.IncludedDerived (already sorted):
+  // IncludedDerived is already sorted most-derived-first by InheritanceMerger. The loop walks it in
+  // reverse, so each new wrap becomes the outer Condition and the most-derived test is evaluated first.
+  for derivedPair in typeMap.IncludedDerived (reversed):
     derivedSrc = derivedPair.Source
     derivedDst = derivedPair.Destination
 
@@ -330,7 +333,7 @@ Build(typeMap, registry) -> LambdaExpression:
     body = Expression.Condition(typeIsExpr, upcast, body)
 
   // Wrap a null guard outside the dispatch chain (matches v1 idiom).
-  if typeMap.SourceType.IsClass:
+  if typeMap.SourceType is not a value type:   # classes and interfaces
     body = Expression.Condition(
       Expression.ReferenceEqual(srcParam, Expression.Constant(null, typeMap.SourceType)),
       Expression.Default(typeMap.DestinationType),
@@ -342,6 +345,8 @@ Build(typeMap, registry) -> LambdaExpression:
 `InvokeLambdaInline(baseBody, srcParam)` substitutes `srcParam` for `baseBody.Parameters[0]` in `baseBody.Body`, producing an inline expression that doesn't require an extra delegate invocation. (Equivalent to v1 ExecutionPlanBuilder's existing `ParameterReplacer` idiom.)
 
 The chain runs as `is`-tests in order, with the **last** branch being the existing base body. Most-derived-first ordering means a `Beagle` source hits the `is Beagle` branch before reaching `is Dog`.
+
+Update-in-place `Map(source, destination)` uses the same dispatch: it takes a derived map's update plan when the runtime source type matches that map and the destination instance is of the derived destination type; otherwise it uses the requested map's plan.
 
 ### 7.2 What happens for nested polymorphic collections
 
@@ -458,11 +463,11 @@ Same gates as v1 (line ≥ 90%, branch ≥ 80%) on the changed files. `Inheritan
 
 2. **"Base Ignore beats derived convention" is a known foot-gun.** AutoMapper's #1 inheritance gotcha. Validator can't help (the binding is "resolved" — to do nothing). Mitigation: README inheritance section must call this out with a worked example. Implementer should add the callout when writing the README update.
 
-3. **`IsExplicit` flag on `PropertyMap` adds mutable state.** Set true by `MappingExpression.ForMember` / `ForCtorParam`, false by `ConventionEngine`. Trivial to maintain, but it's a new field on a v1 type. Validator and merger both depend on it; if either misreads the flag, precedence inverts. Tests §8.1 #6 + #7 together pin the contract.
+3. **`IsExplicit` flag on `PropertyMap` adds mutable state.** Set true by `MappingExpression.ForMember` / `ForCtorParam` / `ForPath`, false by `ConventionEngine`. Trivial to maintain, but it's a new field on a v1 type. Validator and merger both depend on it; if either misreads the flag, precedence inverts. Tests §8.1 #6 + #7 together pin the contract.
 
 4. **Inheritance pass order: only explicit base config flows.** `ResolveInheritance` runs before `ResolveMissingMembers`, so base convention-resolved members don't auto-propagate. This is consistent with AutoMapper's "only configured decisions inherit" semantics. Verified by §8.5 #7. If a counterexample surfaces in implementation, reconsider pass ordering.
 
-5. **`MappingInvoker.Invoke<TSrc, TDst>` `Unsafe.As` short-circuit must be guarded.** v1 currently returns `Unsafe.As<TSource, TDestination>(ref source)` when `typeof(TSource) == typeof(TDestination)`. For `Animal → Animal` maps with Includes, that short-circuit would skip the dispatch chain. The fix is to skip the short-circuit when the registered TypeMap has Includes. This is one extra `&& tm.IncludedDerived.Count == 0` check on the existing branch in `MappingInvoker.Invoke`. Test §8.5 #10 pins this.
+5. **The same-type identity short-circuit must not apply to maps with Includes.** v1 returned `Unsafe.As<TSource, TDestination>(ref source)` when `typeof(TSource) == typeof(TDestination)`. For `Animal → Animal` maps with Includes, that short-circuit would skip the dispatch chain. In the implementation the identity plan lives in `UnmappedPairPlans` and is created only when no `TypeMap` is registered for the pair, so a registered `Animal → Animal` map always runs its own plan, dispatch chain included. Test §8.5 #10 pins this.
 
 6. **`Atlas.Projections` interaction (deferred to v3).** Today's projection package is unaware of `IncludedDerived`. `query.ProjectTo<AnimalDto>(cfg)` against a polymorphic `DbSet<Animal>` projects all rows as `AnimalDto` — derived rows lose their derived shape silently. README inheritance section must document this clearly when the implementation lands; v3 design will lift the limitation by emitting `OfType<>` / `Cast<>` switches that EF Core translates.
 

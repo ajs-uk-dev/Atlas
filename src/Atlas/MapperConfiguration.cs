@@ -50,6 +50,8 @@ public sealed class MapperConfiguration
             expression.DestinationMemberNamingConvention,
             expression.CaseSensitive);
 
+        expression.ResolveDeferredBindings(_conventionOptions);
+
         _enumValidationEnabled = expression.EnumValidationEnabled;
         _openGenericMaps = expression.GetOpenGenericMaps().ToList();
         _globalTransformers = expression.ValueTransformers;
@@ -62,8 +64,9 @@ public sealed class MapperConfiguration
         // explicit config as already-attached (and convention then fills gaps).
         InheritanceMerger.Resolve(typeMaps, pairIndex);
 
+        var sourceProperties = new SourcePropertyCache();
         foreach (var tm in typeMaps)
-            ConventionEngine.ResolveMissingMembers(tm, _conventionOptions, HasRegisteredMap);
+            ConventionEngine.ResolveMissingMembers(tm, _conventionOptions, HasRegisteredMap, sourceProperties);
 
         ReverseMapMirror.Mirror(typeMaps);
 

@@ -74,7 +74,7 @@ var dtos = db.Blogs
     .ToList();
 ```
 
-The configuration is validated eagerly at the call site; non-projectable constructs (delegate-form `ConvertUsing`, missing maps, unmapped destination members) throw `AtlasProjectionException` listing every problem. Default recursion depth is 3 (per-call override available).
+The configuration is validated eagerly at the call site; non-projectable constructs (delegate-form `ConvertUsing`, whether reached by convention or through a `MapFrom` binding, missing maps, unmapped destination members) throw `AtlasProjectionException` listing every problem. Default recursion depth is 3 (per-call override available).
 
 See `docs/Atlas-Design-ProjectTo.md` for the full design.
 
@@ -100,6 +100,8 @@ Member configuration on the base map flows to derived maps with the standard pre
 1. Derived's explicit `MapFrom` / `Ignore` wins
 2. Base's explicit `MapFrom` / `Ignore` is inherited
 3. Convention-based match on the derived map fills the rest
+
+`ForCtorParam` and `ForPath` bindings are inherited in the same way. Included derived maps are dispatched in a stable topological order: a pair whose source type derives from (or implements) another included pair's source type comes first, and otherwise registration order is kept. A base map's hooks reach a derived map once however many include paths lead to it. An inherited `ForPath` is skipped when the derived map has configured an explicit binding of its own on the same path, a prefix of it or a longer path under it; an inherited `ForCtorParam` is matched against the constructor the plan uses for the derived type, and otherwise applies to the derived type's writable property of the same name, without replacing an explicit property binding.
 
 **Foot-gun**: an explicit `Ignore` on the base **overrides** convention on the derived. If you ignore `Animal.Name` on the base map, Dog will also ignore `Name` even if Dog has a matching `Name` property by convention. This is the standard semantics (consistent with AutoMapper) but commonly catches people out — keep it in mind when refactoring inheritance.
 
@@ -134,14 +136,14 @@ cfg.CreateMap<LegacyStatus, OrderStatusV2>()
 
 `mapper.Map<OrderStatusV2>(LegacyStatus.X)` consults: per-value override → ignore → strategy match → fallback → throws `AtlasMappingException`.
 
-**String ↔ enum** is also auto-handled (verbatim member name, case-sensitive parse). Cross-type enum mapping with different underlying types (e.g., `byte` → `int`) auto-converts.
+**String ↔ enum** is also auto-handled (verbatim member name, case-sensitive parse). A null string maps to `null` for a nullable enum destination. Cross-type enum mapping with different underlying types (e.g., `byte` → `int`) auto-converts.
 
 **Strict validation:** `cfg.EnableEnumMappingValidation()` makes `AssertConfigurationIsValid()` enforce that every defined source enum value in every registered enum→enum map is covered by override / ignore / strategy / fallback.
 
 **Foot-gun guards:**
 - `Ignore(srcValue)` produces `default(TDst)`. If `default(TDst)` isn't a defined value of TDst, validation throws — use `MapValue` with an explicit dest instead.
 - `[Flags]` enums: only single-bit defined values are recognized by the auto-strategy. Combinations require explicit `MapValue` declarations.
-- `Atlas.Projections` does NOT translate the enum-mapping switch into LINQ. ProjectTo of enum-typed properties relies on the underlying provider's enum support.
+- `ProjectTo` translates a registered enum-to-enum map into a conditional expression (a SQL `CASE` on providers that support it) using the same per-value rules as in-memory mapping. A map with unresolved source values is rejected by projection validation, because a projection cannot throw per value. A source value outside the defined set projects to the map's `WithFallback` value when one is set, otherwise to the raw numeric value cast to the destination enum (a projection cannot throw). A collection of mapped enums projects element by element. With a registered `E1`→`E2` map, `E1?`→`E2?`, `E1?`→`E2` and `E1`→`E2?` follow in-memory mapping, which uses the default by-value conversion for these shapes (null gives `default`). A `MapFrom` that returns a different collection type whose elements are the same type or convertible is accepted (for example `MapFrom(s => s.Items.Select(i => i.Name))` into `List<string>`). Destination collections are built in the same shapes as in-memory mapping: arrays, anything a `List<T>` is assignable to, `ISet<T>` / `IReadOnlySet<T>` as `HashSet<T>`, and concrete types with a public constructor whose single parameter is exactly `IEnumerable<T>`; an `IEnumerable<T>` destination stays a sequence. Any other shape is rejected by projection validation with `AtlasProjectionException`.
 
 See `docs/Atlas-Design-EnumSurface.md` for the full design.
 
@@ -405,7 +407,7 @@ Use cases: JSON documents, MongoDB BSON, configuration-shaped inputs.
 // Reading: dict → POCO
 var dict = new Dictionary<string, object>
 {
-    ["OrderId"] = 42L,                              // long → int via NumericConversions
+    ["OrderId"] = 42L,                              // long → int
     ["CustomerName"] = "Alice",
     ["Customer.Email"] = "alice@example.com",       // dot-notation populates nested
     ["Lines"] = new[] { new Dictionary<string, object> { ["Sku"] = "X" } }
@@ -429,7 +431,13 @@ Behavior summary:
 - Excess dict keys silently ignored.
 - Nested POCOs read from nested-dict values OR from dot-notation keys (`"Customer.Email"`); top-level wins.
 - Nested POCOs emit as nested `ExpandoObject` regardless of outer destination shape.
-- Enums emit as underlying integer; read via `Convert.ChangeType`.
+- Enums emit as their underlying number. Reading an integral value into an enum member works like a C# cast; enum names parse case-insensitively.
+- Dict → POCO writes only properties with a public setter; POCO → dict reads only properties with a public getter.
+- Nullable value-type properties convert (a null value stays null).
+- All conversions and parsing use the invariant culture. Values of user-defined `IConvertible` types, and `DBNull`, convert to `string` (and to the other primitive targets) through `Convert.ChangeType` with the invariant culture.
+- POCO → dict decides by the value's runtime type: primitives, `string`, `decimal`, `Guid`, `DateTime`, `DateTimeOffset`, `DateOnly`, `TimeOnly`, `TimeSpan` and similar scalar types are stored as they are.
+- A string value is treated as a collection only when the element type is `char`; otherwise `AtlasMappingException` is thrown.
+- Errors raised by a nested map reach the caller with their original exception type.
 - `Atlas.Projections` rejects dynamic-shape mappings (LINQ providers can't translate
   arbitrary key lookups).
 - Self-pair round-trips (`ExpandoObject → ExpandoObject`, `Dictionary<string, object> → Dictionary<string, object>`, etc.) are not supported by the convention-only path; explicit `CreateMap` registration of dynamic-shape pairs is a known v1 limitation (see `docs/Atlas-Design-DynamicMapping.md` §7.5). For dict-to-dict copy semantics, iterate manually.
@@ -529,6 +537,8 @@ WHERE [c].[FirstName] LIKE 'A%'
 ORDER BY [proj].[Total]
 ```
 
+When a destination member's type differs from the source member's (for example `int` to `long`, or `int?` to `int`), the source value is converted, so `Where`, `OrderBy` and `Count` work against it. A chain that continues into a member of such a scalar (`d => d.Name.Length`) is translated as well.
+
 ### Operator scope
 
 | Category | Operators |
@@ -577,7 +587,7 @@ Both throw `AtlasProjectionException` with the same diagnostic content; only the
 
 ### Caching
 
-Translation results cache per `(TypePair, lambda-reference-identity)`. Reuse `static readonly Expression<>` lambdas to maximize cache hits:
+Translation results cache per `(TypePair, lambda-reference-identity)`. The cache holds each entry weakly against its lambda, so an entry is released when the lambda is collected. Reuse `static readonly Expression<>` lambdas to maximize cache hits:
 
 ```csharp
 public static class OrderFilters
@@ -590,7 +600,7 @@ db.Orders.UseAsDataSource(cfg).For<OrderDto>().Where(OrderFilters.Active).ToList
 db.Orders.UseAsDataSource(cfg).For<OrderDto>().Where(OrderFilters.Active).ToList();
 ```
 
-Freshly-constructed lambdas (`d => d.Total > 100`) miss the cache (different reference each call). They translate once each; correctness unchanged.
+Freshly-constructed lambdas (`d => d.Total > 100`) miss the cache (different reference each call). They translate once each and are released with the lambda; correctness unchanged.
 
 ### Limitations
 
@@ -644,6 +654,16 @@ Behavior summary:
 - Convention: ONE flag on the OUTERMOST typemap of a potentially-cyclic graph
   is enough. Inner typemaps inherit cycle-safety at runtime via a per-call
   cache threaded through the call chain.
+- A top-level collection or dictionary whose elements use a flagged map gets a
+  reference-tracking context, and so does an unflagged base map with a flagged
+  included derived map.
+- Once a call has a reference-tracking context, every map in that call uses it, flagged or not:
+  with a top-level collection that reaches a flagged map, a repeated unflagged element maps to
+  one shared instance. For a reference-type source, a value-type (struct) destination also uses
+  the cache as a cycle guard: a re-entrant map of a source that is already being mapped returns
+  the struct registered at the start (default or constructor-created, not yet populated), so a
+  cyclic graph terminates; the finished struct is registered again once populated, so a source
+  instance mapped a second time gets a fully populated copy.
 - Pre-population semantics: a destination is registered into the cache BEFORE
   its members are populated, which is what breaks cycles. Back-references
   resolve to the partially-constructed destination, fully populated by the
@@ -682,19 +702,20 @@ See `docs/Atlas-Design-ReferenceHandling.md` for the full specification.
 
 | Feature | Notes |
 |---|---|
-| Convention-based name matching | PascalCase canonical form; `CaseSensitive` toggle. |
+| Convention-based name matching | PascalCase canonical form; `CaseSensitive` toggle. A `MapperProfile` may set its own naming conventions and `CaseSensitive`; they apply to that profile's maps, and the configuration-level value applies where the profile sets none. `T?` source members bind to `T` destination members of the same name; null gives `default(T)`. |
 | Naming-convention translation | PascalCase ↔ camelCase ↔ snake_case. |
-| Recursive flattening | `Customer.Name` → `CustomerName`. |
-| `ForMember` / `Ignore` | Per-destination-member overrides. |
+| Recursive flattening | `Customer.Name` → `CustomerName`; intermediate members with multi-word names resolve too (`BillingAddressCity` → `BillingAddress.City`). An exact same-name member wins. |
+| `ForMember` / `Ignore` | Per-destination-member overrides. A nested selector (`d => d.Inner.Name`) throws `ArgumentException` at configuration time; use `ForPath`. A selector whose receiver is the parameter behind a cast or interface conversion is accepted. |
 | `MapFrom(expression)` / `MapFrom(constant)` | Source override or literal value. |
 | Constructor / record / `init` / `required` mapping | Constructor parameters always match case-insensitively. |
 | `ConvertUsing<T>()` and lambda converters | Whole-type custom conversion. |
-| Collections | `List<T>`, `IList<T>`, `ICollection<T>`, `IEnumerable<T>`, `T[]`. Top-level `mapper.Map<List<TDst>>(srcList)` auto-maps element-by-element when the element map `TSrc → TDst` is registered — no explicit collection `CreateMap` needed. |
+| Runtime-typed source | `mapper.Map<TDestination>(object source)` resolves by the runtime type of the source: an exact map first, then base types nearest first, then the most specific registered interface. The result is cached per runtime type. |
+| Collections | `T[]`, `List<T>` and the interfaces it implements (`IList<T>`, `ICollection<T>`, `IEnumerable<T>`, `IReadOnlyList<T>`, …), `ISet<T>` and `IReadOnlySet<T>` (built as `HashSet<T>`), and concrete collection types with a public constructor whose single parameter is exactly `IEnumerable<T>` (for example `HashSet<T>`); elements are passed in source enumeration order, so the final order is whatever that constructor produces (a `Stack<T>` built from a `Stack<T>` comes out reversed). The element map is not resolved until a non-null element needs it, so an empty or all-null collection maps even with no element map registered. Any other destination collection type throws `AtlasMappingException`. Top-level `mapper.Map<List<TDst>>(srcList)` auto-maps element-by-element when the element map `TSrc → TDst` is registered — no explicit collection `CreateMap` needed. |
 | `Dictionary<K,V>` | Element-by-element mapping. |
-| Update-in-place | `mapper.Map(source, existingDestination)`. |
-| Validation | `AssertConfigurationIsValid()` returns every error in one exception. |
+| Update-in-place | `mapper.Map(source, existingDestination)`. Dispatches to an included derived map when the runtime source type matches and the destination instance is of the derived destination type. A map configured with `ConvertUsing<TConverter>()` passes the existing destination to `ITypeConverter.Convert(source, destination)` (the converter must write into it; its return value is ignored); a delegate-form `ConvertUsing(Func<,>)` map throws `AtlasMappingException`, because the converter's result cannot reach the caller. |
+| Validation | `AssertConfigurationIsValid()` returns every error in one exception. It checks `MapFrom` result types, constructor parameters of classes built through a constructor, and collection members (an unbuildable destination collection type, or element types with no registered map). With `MemberList.Source`, source members read inside `MapFrom` expressions count as mapped. |
 | Eager compile | `CompileMappings()` removes first-call latency. |
-| Lazy compile | First call to a registered map compiles it under a lock; subsequent calls hit the cache. |
+| Lazy compile | First call to a registered map compiles it under a lock; lookups of already compiled maps are lock-free. |
 | Assembly scanning | `services.AddAtlas(...)` overloads, marker generic, params Assembly[]. |
 
 ## Deferred to v2

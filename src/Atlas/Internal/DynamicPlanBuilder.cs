@@ -685,8 +685,7 @@ internal static class DynamicPlanBuilder
 
         // 4. Scalar / enum / nested POCO / string — existing Task 7 SerializeValue path.
         var boxed = Expression.Convert(memberAccess, typeof(object));
-        return Expression.Call(_serializeValue, boxed,
-            Expression.Constant(srcMemberType, typeof(Type)), registryConst, ctxParam);
+        return Expression.Call(_serializeValue, boxed, registryConst, ctxParam);
     }
 
     /// <summary>
@@ -795,11 +794,19 @@ internal static class DynamicPlanBuilder
 
         Expression current = sourceExpr;
         foreach (var transformer in transformers)
-        {
-            var paramSubst = new DynamicParameterReplacer(transformer.Parameters[0], current);
-            current = paramSubst.Visit(transformer.Body)!;
-        }
+            current = ApplyTransformer(transformer, current);
         return current;
+    }
+
+    private static Expression ApplyTransformer(LambdaExpression transformer, Expression input)
+    {
+        var parameter = transformer.Parameters[0];
+        if (input is ParameterExpression or ConstantExpression)
+            return new DynamicParameterReplacer(parameter, input).Visit(transformer.Body)!;
+
+        var local = Expression.Variable(parameter.Type, parameter.Name);
+        var body = new DynamicParameterReplacer(parameter, local).Visit(transformer.Body)!;
+        return Expression.Block(body.Type, new[] { local }, Expression.Assign(local, input), body);
     }
 
     private sealed class DynamicParameterReplacer(ParameterExpression from, Expression to) : ExpressionVisitor

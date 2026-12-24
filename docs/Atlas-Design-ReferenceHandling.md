@@ -18,7 +18,7 @@ This document specifies Atlas's eleventh post-MVP feature: **opt-in cycle-safe a
 
 3. **Cache shape: `Dictionary<(object source, Type destinationType), object>` with `ReferenceEquals`-on-source equality.** Pre-population semantics — destination is registered into the cache BEFORE its members are populated, which is what breaks cycles. Same source mapped to two destination types within one call gets two cache slots (rare in practice but correct).
 
-4. **Cycle-safety propagates DOWN automatically.** When the top-level typemap has `PreserveReferences = true`, a `MappingContext` is allocated at the public-API boundary and threaded through every nested map call. Inner non-PR-flagged typemaps inherit the protection — they consult and register the cache without needing their own flag. Single mental model: "I marked `Department`; my whole Department graph is cycle-safe."
+4. **Cycle-safety propagates DOWN automatically.** When the top-level typemap has `PreserveReferences = true`, a `MappingContext` is allocated at the public-API boundary and threaded through every nested map call. Inner non-PR-flagged typemaps inherit the protection — they consult and register the cache without needing their own flag. Single mental model: "I marked `Department`; my whole Department graph is cycle-safe." The context is also allocated when the top-level pair is a collection or dictionary whose elements use a flagged map, and when an unflagged base map has a flagged included derived map (`ContextRequirementAnalyzer`). An unflagged object map with a flagged *member* still gets no context. Once a call has a context, every compiled plan in that call consults and fills it, flagged or not, except plans with a value-type source, which never take part in reference tracking. For a reference-type source, a value-type (struct) destination also uses the reference cache as a cycle guard: a re-entrant map of a source that is already being mapped returns the struct registered at the start (default or constructor-created, not yet populated), so a cyclic graph terminates, and the finished struct is registered again once populated, so a source instance mapped a second time gets a fully populated copy.
 
 5. **Universal `MappingContext?` parameter on every compiled lambda.** Every typemap's compiled lambda — flagged or not — accepts a nullable `MappingContext?`. `null` means "no PreserveReferences active" → fast path with zero cache work. Non-null means "active" → cache lookup + register before body. The OFF path adds one nullable check per nested map call (≤1 ns).
 
@@ -86,7 +86,7 @@ IMapper.Map dispatch
 
 ### 2.2 Key design decisions
 
-1. **Context allocated at the public-API boundary, not inside compiled lambdas.** When `IMapper.Map` is called, it inspects `typeMap.PreserveReferences`. If `true`, allocate fresh `MappingContext`. If `false`, pass `null`. This keeps the allocation off the hot path of non-PR maps.
+1. **Context allocated at the public-API boundary, not inside compiled lambdas.** When `IMapper.Map` is called, it inspects `typeMap.PreserveReferences`. If `true`, allocate fresh `MappingContext`. If `false`, pass `null`. This keeps the allocation off the hot path of non-PR maps. In the implementation the decision is made once per pair (`PairEntry.NeedsContext`, from `ContextRequirementAnalyzer`), and also yields a context for a collection or dictionary pair whose elements use a flagged map and for a base map with a flagged included derived map.
 
 2. **Universal `MappingContext?` parameter on every compiled lambda signature.** Today's signature `Func<TSrc, TDst>` becomes `Func<TSrc, MappingContext?, TDst>`. Public Map calls always pass either a fresh context or null. Cost on the OFF path: one parameter passed by reference + one nullable check per nested invoke (≈1-2 ns per call; well below v1's existing per-call overhead).
 
@@ -146,7 +146,7 @@ Audit at implementation time: grep for `PreserveReferences` after each task; ver
 
 All three sites must write the field. Implementation tasks include explicit propagation tests for each.
 
-**Bug-7 (multi-stage routing claims):** the propagation rule "context allocated iff top-level typemap is flagged" is single-stage and explicit. No "naturally handles itself" claims. The `ctx is null` check is the explicit signal.
+**Bug-7 (multi-stage routing claims):** the propagation rule "context allocated iff top-level typemap is flagged" is single-stage and explicit. (The implementation widens "top-level typemap" to the pair's reachable collection elements, dictionary keys and values, and included derived maps; members and constructor parameters of an object map are not followed.) No "naturally handles itself" claims. The `ctx is null` check is the explicit signal.
 
 ---
 
@@ -540,7 +540,7 @@ The `ctx` flows uniformly through every element call. So `List<Person>` containi
 
 ### 5.5 Public-API boundary: `IMapper.Map` allocates the context
 
-In `Mapper.cs`, the existing public Map overloads change to allocate `MappingContext` based on the typemap's flag:
+In `Mapper.cs`, the existing public Map overloads change to allocate `MappingContext` based on the typemap's flag (the implementation reads `NeedsContext` from the cached pair entry, see §2.1; the sketch below shows the original per-flag check):
 
 ```csharp
 public TDestination Map<TSource, TDestination>(TSource source)
@@ -556,7 +556,7 @@ public TDestination Map<TSource, TDestination>(TSource source)
 Three overloads change:
 - `Map<TSrc, TDst>(TSrc)` — fresh-map.
 - `Map<TSrc, TDst>(TSrc, TDst)` — update-in-place. Calls `InvokeUpdate` with the allocated context.
-- `Map<TDst>(object)` — runtime-typed source. Allocates context based on the typemap fetched via reflection.
+- `Map<TDst>(object)` — runtime-typed source. Allocates context based on the entry resolved for the source's runtime type (cached per runtime type; no reflection per call).
 
 The `ctx` allocation happens ONCE per top-level Map call. Every nested call inside the compiled lambda graph reuses the same instance.
 
@@ -571,6 +571,8 @@ var invoke = typeof(MappingInvoker)
     .MakeGenericMethod(srcType, dstType);
 return (T?)invoke.Invoke(null, new object?[] { registry, value, ctx });   // pass ctx through
 ```
+
+In the implementation these helpers call `DynamicDispatch.Invoke(srcType, dstType, registry, value, ctx)`, which uses a delegate closed once per pair instead of `MethodInfo.Invoke`, so `ctx` is still passed through and errors from the nested map reach the caller unwrapped.
 
 These helpers must be updated to accept and pass `MappingContext? ctx` themselves. Their callers (DynamicPlanBuilder's emitted lambda bodies) pass through the same `ctx` parameter. So DynamicMapping and PreserveReferences compose naturally — a PreserveReferences-flagged dynamic-shaped call would thread `ctx` through both layers.
 

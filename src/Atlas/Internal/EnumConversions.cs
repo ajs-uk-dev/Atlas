@@ -15,14 +15,6 @@ internal static class EnumConversions
 
     private static readonly EnumMapConfig DefaultEnumConfig = new();
 
-    private static readonly System.Reflection.MethodInfo EnumGetNameMethod =
-        typeof(Enum).GetMethod(nameof(Enum.GetName), new[] { typeof(Type), typeof(object) })!;
-
-    private static readonly System.Reflection.MethodInfo DictionaryTryGetValueMethod =
-        typeof(Dictionary<string, object>).GetMethod(
-            nameof(Dictionary<string, object>.TryGetValue),
-            new[] { typeof(string), typeof(object).MakeByRefType() })!;
-
     private static readonly System.Reflection.MethodInfo StringConcat3Method =
         typeof(string).GetMethod(nameof(string.Concat), new[] { typeof(string), typeof(string), typeof(string) })!;
 
@@ -56,7 +48,7 @@ internal static class EnumConversions
             return BuildEnumToString(srcExpr, srcCore);
 
         if (srcCore == typeof(string) && dstCore.IsEnum)
-            return BuildStringToEnum(srcExpr, dstCore, cache);
+            return BuildStringToEnum(srcExpr, dstType, dstCore, cache);
 
         // Underlying-numeric conversions — straight cast.
         return Expression.Convert(srcExpr, dstType);
@@ -117,54 +109,76 @@ internal static class EnumConversions
 
     private static Expression BuildEnumToString(Expression srcExpr, Type srcEnum)
     {
-        if (Nullable.GetUnderlyingType(srcExpr.Type) is not null)
-        {
-            // src.HasValue ? Enum.GetName(srcEnum, src.Value) : null
-            var hasValue = Expression.Property(srcExpr, "HasValue");
-            var srcValue = Expression.Property(srcExpr, "Value");   // typed as srcEnum
-            var getNameCall = Expression.Call(
-                EnumGetNameMethod,
-                Expression.Constant(srcEnum),
-                Expression.Convert(srcValue, typeof(object)));
-            return Expression.Condition(hasValue, getNameCall, Expression.Constant(null, typeof(string)));
-        }
+        if (Nullable.GetUnderlyingType(srcExpr.Type) is null)
+            return BuildNameSwitch(srcExpr, srcEnum);
 
-        return Expression.Call(EnumGetNameMethod, Expression.Constant(srcEnum), Expression.Convert(srcExpr, typeof(object)));
+        var input = Expression.Variable(srcExpr.Type, "input");
+        return Expression.Block(
+            typeof(string),
+            [input],
+            Expression.Assign(input, srcExpr),
+            Expression.Condition(
+                Expression.Property(input, nameof(Nullable<int>.HasValue)),
+                BuildNameSwitch(Expression.Property(input, nameof(Nullable<int>.Value)), srcEnum),
+                Expression.Constant(null, typeof(string))));
     }
 
-    private static Expression BuildStringToEnum(Expression srcExpr, Type dstEnum, StringToEnumCache cache)
+    private static Expression BuildNameSwitch(Expression value, Type enumType)
     {
-        var dict = cache.GetOrCreateForType(dstEnum);
-        var dictConst = Expression.Constant(dict, typeof(Dictionary<string, object>));
+        var cases = Enum.GetValues(enumType).Cast<object>().Distinct().Select(defined =>
+            Expression.SwitchCase(
+                Expression.Constant(Enum.GetName(enumType, defined), typeof(string)),
+                Expression.Constant(defined, enumType)));
+        return Expression.Switch(typeof(string), value, Expression.Constant(null, typeof(string)), null, cases);
+    }
 
-        var outVar = Expression.Variable(typeof(object), "v");
+    private static Expression BuildStringToEnum(Expression srcExpr, Type dstFullType, Type dstEnum, StringToEnumCache cache)
+    {
+        var text = Expression.Variable(typeof(string), "text");
+        var parsed = Expression.Variable(dstEnum, "parsed");
+        Expression onHit = Nullable.GetUnderlyingType(dstFullType) is null ? parsed : Expression.Convert(parsed, dstFullType);
+        var lookup = Expression.Condition(
+            BuildNameLookup(cache.GetOrCreateTypedForType(dstEnum), text, parsed),
+            onHit,
+            BuildMismatchThrow(text, dstEnum, dstFullType));
 
-        var mismatchThrow = Expression.Throw(
+        return Expression.Block(
+            dstFullType,
+            [text, parsed],
+            Expression.Assign(text, srcExpr),
+            Expression.Condition(
+                Expression.ReferenceEqual(text, Expression.Constant(null, typeof(string))),
+                BuildNullStringResult(dstEnum, dstFullType),
+                lookup));
+    }
+
+    private static Expression BuildNameLookup(object names, Expression text, Expression parsed)
+    {
+        var namesType = names.GetType();
+        return Expression.Call(
+            Expression.Constant(names, namesType),
+            namesType.GetMethod(nameof(Dictionary<string, object>.TryGetValue))!,
+            text,
+            parsed);
+    }
+
+    private static Expression BuildNullStringResult(Type dstEnum, Type dstFullType) =>
+        Nullable.GetUnderlyingType(dstFullType) is not null
+            ? Expression.Default(dstFullType)
+            : Expression.Throw(
+                Expression.New(
+                    AtlasMappingExceptionCtor,
+                    Expression.Constant($"Cannot map null string to enum type {dstEnum.Name}.")),
+                dstFullType);
+
+    private static Expression BuildMismatchThrow(Expression text, Type dstEnum, Type dstFullType) =>
+        Expression.Throw(
             Expression.New(
                 AtlasMappingExceptionCtor,
                 Expression.Call(
                     StringConcat3Method,
                     Expression.Constant("String value '"),
-                    srcExpr,
+                    text,
                     Expression.Constant($"' does not match any defined name of {dstEnum.Name}."))),
-            dstEnum);
-
-        var nullThrow = Expression.Throw(
-            Expression.New(
-                AtlasMappingExceptionCtor,
-                Expression.Constant($"Cannot map null string to enum type {dstEnum.Name}.")),
-            dstEnum);
-
-        // Block: null guard → TryGetValue lookup → cast or throw
-        return Expression.Block(
-            dstEnum,
-            new[] { outVar },
-            Expression.IfThen(
-                Expression.ReferenceEqual(srcExpr, Expression.Constant(null, typeof(string))),
-                nullThrow),
-            Expression.Condition(
-                Expression.Call(dictConst, DictionaryTryGetValueMethod, srcExpr, outVar),
-                Expression.Convert(outVar, dstEnum),
-                mismatchThrow));
-    }
+            dstFullType);
 }

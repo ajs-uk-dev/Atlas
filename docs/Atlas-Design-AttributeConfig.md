@@ -561,6 +561,8 @@ var actionType = typeof(Action<>).MakeGenericType(imemberConfigClosed);
 var optionsCallback = Expression.Lambda(actionType, body, optParam).Compile();
 ```
 
+In the implementation, when the null-substitute attribute (`[DefaultWhenNull]` in the code) has no `[From]` alongside it, the source member is resolved by convention. If the destination's name matches a source member exactly, the scanner emits a `MapFrom` of that member. Otherwise (naming conventions, flattening) the resolution waits until the configuration is built: the scanner queues a deferred binding that `MapperConfiguration` runs with the final convention options and the originating profile's conventions, so the order of `AddMaps` and option assignments does not matter. The deferred binding records a normal member binding (the resolved source path plus the null substitute), not a `MapFrom`/custom expression, so `[Map(ReverseMap = true)]` still mirrors it. A source that cannot be resolved raises `AtlasConfigurationException` from `new MapperConfiguration(...)`, with an error naming the destination member.
+
 **5.4c — Invoke `ForMember<TMember>(selector, optionsCallback)`:**
 
 ```csharp

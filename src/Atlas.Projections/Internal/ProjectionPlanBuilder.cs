@@ -17,13 +17,16 @@ internal static class ProjectionPlanBuilder
             ?? throw new InvalidOperationException(
                 $"No map registered for {root.Source.Name} -> {root.Destination.Name}.");
         var srcParam = Expression.Parameter(tm.SourceType, "src");
-        var body = BuildBody(tm, srcParam, depth: 0, registry, maxDepth);
+        var body = EnumMapProjection.IsEnumMap(tm)
+            ? EnumMapProjection.Build(tm, srcParam)
+            : BuildBody(tm, srcParam, depth: 0, registry, maxDepth);
         var funcType = typeof(Func<,>).MakeGenericType(tm.SourceType, tm.DestinationType);
         return Expression.Lambda(funcType, body, srcParam);
     }
 
     private static Expression BuildBody(TypeMap tm, Expression srcExpr, int depth, MapperRegistry registry, int maxDepth)
     {
+        RejectCustomConverterOrThrow(tm);
         RejectHooksOrThrow(tm);
         RejectDynamicOrThrow(tm);
         RejectPreserveReferencesOrThrow(tm);
@@ -141,28 +144,20 @@ internal static class ProjectionPlanBuilder
             }
             return source;
         }
-        if (targetType.IsAssignableFrom(source.Type)) return Expression.Convert(source, targetType);
-        if (NumericConversions.HasImplicitConversion(source.Type, targetType))
-            return Expression.Convert(source, targetType);
+        var converted = ScalarConversion.TryConvert(source, targetType);
+        if (converted is not null) return converted;
 
-        // Handle asymmetric nullable cases that NumericConversions rejects at line 21
-        // (it requires BOTH sides to be nullable for the symmetric unwrap).
-        // Case A: Nullable<T> → U  — unwrap (and optionally widen) (e.g. int? → int, int? → long).
-        // Case B: T → Nullable<U>  — widen then wrap   (e.g. int → long?).
-        var srcUnderlying = Nullable.GetUnderlyingType(source.Type);
-        var dstUnderlying = Nullable.GetUnderlyingType(targetType);
-        if (srcUnderlying is not null && dstUnderlying is null
-            && (srcUnderlying == targetType || NumericConversions.HasImplicitConversion(srcUnderlying, targetType)))
-            return Expression.Convert(source, targetType);
-        if (srcUnderlying is null && dstUnderlying is not null
-            && (source.Type == dstUnderlying || NumericConversions.HasImplicitConversion(source.Type, dstUnderlying)))
-            return Expression.Convert(source, targetType);
+        if (EnumMapProjection.IsNullableShape(registry, source.Type, targetType))
+            return EnumMapProjection.BuildForShape(source, targetType);
 
         if (IsCollection(source.Type) && IsCollection(targetType))
             return BuildCollectionProjection(source, targetType, depth, registry, maxDepth);
 
         var nestedTm = registry.GetTypeMap(new TypePair(source.Type, targetType));
         if (nestedTm is null) return source; // validator should have caught this
+
+        if (EnumMapProjection.IsEnumMap(nestedTm))
+            return EnumMapProjection.Build(nestedTm, source);
 
         return BuildNestedProjection(source, nestedTm, depth + 1, registry, maxDepth);
     }
@@ -181,7 +176,7 @@ internal static class ProjectionPlanBuilder
         var nestedBody = BuildBody(nestedTm, nestedParam, depth, registry, maxDepth);
         var inlined = ParameterReplacer.Replace(nestedBody, nestedParam, pathExpr);
 
-        if (pathExpr.Type.IsClass)
+        if (!pathExpr.Type.IsValueType)
         {
             return Expression.Condition(
                 Expression.ReferenceEqual(pathExpr, Expression.Constant(null, pathExpr.Type)),
@@ -198,23 +193,11 @@ internal static class ProjectionPlanBuilder
         MapperRegistry registry,
         int maxDepth)
     {
+        ProjectedCollection.ThrowIfUnsupported(sourceExpr.Type, targetType);
         var srcElem = GetEnumerableElementType(sourceExpr.Type)!;
         var dstElem = GetEnumerableElementType(targetType)!;
 
-        var elementMap = registry.GetTypeMap(new TypePair(srcElem, dstElem));
-        Expression selector;
-        if (elementMap is not null)
-        {
-            var itemParam = Expression.Parameter(srcElem, "i");
-            var itemBody = BuildBody(elementMap, itemParam, depth + 1, registry, maxDepth);
-            selector = Expression.Lambda(itemBody, itemParam);
-        }
-        else
-        {
-            // No element map — identity (covers e.g. List<string> -> List<string>).
-            var itemParam = Expression.Parameter(srcElem, "i");
-            selector = Expression.Lambda(itemParam, itemParam);
-        }
+        var selector = BuildElementSelector(srcElem, dstElem, depth, registry, maxDepth);
 
         var selectCall = Expression.Call(
             typeof(Enumerable),
@@ -223,11 +206,24 @@ internal static class ProjectionPlanBuilder
             sourceExpr,
             selector);
 
-        if (targetType.IsArray)
-            return Expression.Call(typeof(Enumerable), nameof(Enumerable.ToArray), new[] { dstElem }, selectCall);
-        if (IsListLike(targetType))
-            return Expression.Call(typeof(Enumerable), nameof(Enumerable.ToList), new[] { dstElem }, selectCall);
-        return selectCall; // IEnumerable<T> destination
+        return ProjectedCollection.Finish(selectCall, targetType, dstElem);
+    }
+
+    private static LambdaExpression BuildElementSelector(
+        Type srcElem,
+        Type dstElem,
+        int depth,
+        MapperRegistry registry,
+        int maxDepth)
+    {
+        var itemParam = Expression.Parameter(srcElem, "i");
+        var elementMap = registry.GetTypeMap(new TypePair(srcElem, dstElem));
+        if (elementMap is not null && EnumMapProjection.IsEnumMap(elementMap))
+            return Expression.Lambda(EnumMapProjection.Build(elementMap, itemParam), itemParam);
+        if (elementMap is not null)
+            return Expression.Lambda(BuildBody(elementMap, itemParam, depth + 1, registry, maxDepth), itemParam);
+
+        return Expression.Lambda(ConvertOrInline(itemParam, dstElem, depth + 1, registry, maxDepth), itemParam);
     }
 
     private static Expression BuildNullSafePath(Expression source, IReadOnlyList<PropertyInfo> path)
@@ -236,7 +232,7 @@ internal static class ProjectionPlanBuilder
         foreach (var step in path)
         {
             var stepProp = Expression.Property(current, step);
-            if (current.Type.IsClass)
+            if (!current.Type.IsValueType)
             {
                 current = Expression.Condition(
                     Expression.ReferenceEqual(current, Expression.Constant(null, current.Type)),
@@ -327,6 +323,15 @@ internal static class ProjectionPlanBuilder
         return current;
     }
 
+    private static void RejectCustomConverterOrThrow(TypeMap tm)
+    {
+        if (tm.CustomConverter is null) return;
+        throw new AtlasProjectionException(new List<ProjectionDiagnostic>
+        {
+            new(tm.SourceType, tm.DestinationType, "(whole map)", ProjectionCompatibility.CustomConverterReason)
+        });
+    }
+
     private static void RejectHooksOrThrow(TypeMap tm)
     {
         if (tm.BeforeHooks.Count == 0 && tm.AfterHooks.Count == 0) return;
@@ -388,15 +393,6 @@ internal static class ProjectionPlanBuilder
 
     private static bool IsCollection(Type t) =>
         t != typeof(string) && typeof(System.Collections.IEnumerable).IsAssignableFrom(t);
-
-    private static bool IsListLike(Type t)
-    {
-        if (!t.IsGenericType) return false;
-        var def = t.GetGenericTypeDefinition();
-        return def == typeof(List<>) || def == typeof(IList<>) ||
-               def == typeof(ICollection<>) || def == typeof(IReadOnlyList<>) ||
-               def == typeof(IReadOnlyCollection<>);
-    }
 
     private static Type? GetEnumerableElementType(Type t)
     {

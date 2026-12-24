@@ -99,13 +99,16 @@ internal sealed class MappingExpression<TSource, TDestination> : IMappingExpress
         TypeMap.EnsureMutable();
         var converter = new TConverter();
         Func<TSource, TDestination> del = source => converter.Convert(source, default!);
+        Func<TSource, TDestination, TDestination> update = converter.Convert;
         TypeMap.CustomConverter = del;
+        TypeMap.CustomUpdateConverter = update;
     }
 
     public void ConvertUsing(Func<TSource, TDestination> converter)
     {
         TypeMap.EnsureMutable();
         TypeMap.CustomConverter = converter;
+        TypeMap.CustomUpdateConverter = null;
     }
 
     public IMappingExpression<TSource, TDestination> Include<TDerivedSource, TDerivedDestination>()
@@ -308,12 +311,21 @@ internal sealed class MappingExpression<TSource, TDestination> : IMappingExpress
         if (body is UnaryExpression { NodeType: ExpressionType.Convert, Operand: var operand })
             body = operand;
 
-        if (body is MemberExpression { Member: PropertyInfo prop })
+        if (body is MemberExpression { Member: PropertyInfo prop, Expression: { } receiver }
+            && UnwrapConversions(receiver) is ParameterExpression)
             return prop;
 
         throw new ArgumentException(
-            "Destination selector must be a single property access expression (e.g., d => d.PropertyName).",
+            "Destination selector must be a single property access expression (e.g., d => d.PropertyName). " +
+            "To write into a nested member use ForPath (e.g., ForPath(d => d.Inner.Name, ...)).",
             nameof(selector));
+    }
+
+    private static Expression UnwrapConversions(Expression expression)
+    {
+        while (expression is UnaryExpression { NodeType: ExpressionType.Convert or ExpressionType.ConvertChecked or ExpressionType.TypeAs } unary)
+            expression = unary.Operand;
+        return expression;
     }
 
     private static IReadOnlyList<PropertyInfo> ExtractPath<TMember>(Expression<Func<TDestination, TMember>> selector)

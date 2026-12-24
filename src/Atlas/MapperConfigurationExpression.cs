@@ -12,6 +12,7 @@ public sealed class MapperConfigurationExpression
 {
     private readonly Dictionary<TypePair, TypeMap> _typeMaps = new();
     private readonly List<OpenGenericTypeMap> _openGenericMaps = new();
+    private readonly List<DeferredBinding> _deferredBindings = new();
     private bool _built;
 
     public NamingConvention SourceMemberNamingConvention { get; set; } = NamingConvention.PascalCase;
@@ -136,6 +137,35 @@ public sealed class MapperConfigurationExpression
 
     internal void MarkBuilt() => _built = true;
 
+    /// <summary>Queues a binding that needs the final convention options; run by <see cref="ResolveDeferredBindings"/>.</summary>
+    internal void AddDeferredBinding(Action<ConventionOptions, List<ConfigurationError>> binding) =>
+        _deferredBindings.Add(new DeferredBinding(binding));
+
+    /// <summary>
+    /// Runs the queued bindings with the configuration-level options in effect at build time. A binding
+    /// that succeeded is not run again; one that failed is retried and reports the same errors.
+    /// </summary>
+    /// <exception cref="AtlasConfigurationException">Thrown with every error the bindings reported.</exception>
+    internal void ResolveDeferredBindings(ConventionOptions options)
+    {
+        var errors = new List<ConfigurationError>();
+        foreach (var binding in _deferredBindings.Where(b => !b.Applied))
+        {
+            var errorCount = errors.Count;
+            binding.Run(options, errors);
+            binding.Applied = errors.Count == errorCount;
+        }
+
+        if (errors.Count > 0)
+            throw new AtlasConfigurationException(errors);
+    }
+
+    private sealed class DeferredBinding(Action<ConventionOptions, List<ConfigurationError>> run)
+    {
+        public Action<ConventionOptions, List<ConfigurationError>> Run { get; } = run;
+        public bool Applied { get; set; }
+    }
+
     public void AddProfile<TProfile>() where TProfile : MapperProfile, new()
     {
         EnsureMutable();
@@ -176,6 +206,9 @@ public sealed class MapperConfigurationExpression
             AttributeScanner.Discover(asm, this);
         }
     }
+
+    /// <summary>Registered type-map for <paramref name="pair"/>, or null. Does not copy the map list.</summary>
+    internal TypeMap? TryGetTypeMap(TypePair pair) => _typeMaps.GetValueOrDefault(pair);
 
     /// <summary>Read-only snapshot of registered type-maps. Used by tests and by MapperConfiguration.</summary>
     internal IReadOnlyList<TypeMap> GetTypeMaps() => _typeMaps.Values.ToList();

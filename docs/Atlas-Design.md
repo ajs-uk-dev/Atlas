@@ -17,7 +17,7 @@
 4. Per-member overrides: `MapFrom(expression)`, `MapFrom(constant)`, `Ignore()`.
 5. Per-constructor-parameter overrides for record / immutable destinations.
 6. Custom type converters (`ITypeConverter<TSource, TDestination>`).
-7. Collections (source `IEnumerable<T>` / `T[]` / `List<T>` → destination `List<T>` / `IList<T>` / `ICollection<T>` / `IEnumerable<T>` / `T[]`) and dictionaries (`Dictionary<K,V>` → `Dictionary<K,V>`).
+7. Collections (source `IEnumerable<T>` / `T[]` / `List<T>` → destination `T[]`, anything a `List<T>` is assignable to, `ISet<T>` / `IReadOnlySet<T>` built as `HashSet<T>`, or a concrete type with a public constructor whose single parameter is exactly `IEnumerable<T>`) and dictionaries (`Dictionary<K,V>` → `Dictionary<K,V>`).
 8. New-instance and update-in-place mapping shapes.
 9. Runtime configuration validation (`AssertConfigurationIsValid`) with structured error reporting.
 10. Explicit eager compilation (`CompileMappings`) and automatic eager compile inside `AddAtlas`.
@@ -291,6 +291,8 @@ public interface IMapper
 }
 ```
 
+`Map<TDestination>(object source)` resolves the map by the runtime type of `source`: an exact map first, then base types nearest first, then the most specific registered interface; the choice is cached per runtime type. `Map(source, destination)` dispatches to an included derived map when the runtime source type matches and the destination instance is of the derived destination type. For a map configured with `ConvertUsing<TConverter>()` it passes the existing destination to `ITypeConverter.Convert(source, destination)` (the converter must write into it; its return value is ignored because the method returns nothing); for a delegate-form `ConvertUsing(Func<,>)` map it throws `AtlasMappingException`, because the method returns nothing and the converter's result cannot reach the caller.
+
 ### 4.2 `Atlas.MapperConfiguration`
 ```csharp
 namespace Atlas;
@@ -358,6 +360,8 @@ public abstract class MapperProfile
     public bool? CaseSensitive { get; protected set; }
 }
 ```
+
+The profile's naming conventions and `CaseSensitive` apply to that profile's maps: the profile value when set, otherwise the configuration-level value.
 
 ### 4.5 `Atlas.MemberList`
 ```csharp
@@ -555,9 +559,9 @@ One per destination member. Three mutually-exclusive states: source-resolved (ca
 ### 5.5 `MapperRegistry`
 Two dictionaries:
 - `Dictionary<TypePair, TypeMap>` — populated during configuration build.
-- `Dictionary<TypePair, Delegate>` — populated by `CompileMappings`; this is the hot-path lookup.
+- `Dictionary<TypePair, Delegate>` — populated by `CompileMappings` or on first use; this is the hot-path lookup.
 
-Both dictionaries are populated under a build-time lock; after `MapperConfiguration` construction returns, both are read-only (the configuration itself is immutable).
+The type-map dictionary is populated under a build-time lock; after `MapperConfiguration` construction returns it is read-only (the configuration itself is immutable). The delegate dictionary is a `ConcurrentDictionary` read without a lock; only compiling and adding an entry takes the compile lock.
 
 ### 5.6 `ConventionEngine`
 For each `TypeMap`, walks the destination type's writable members and finds a corresponding source member (or member chain, via flattening). Algorithm in §6.
@@ -585,7 +589,7 @@ input: destination member D
 
 2. Try direct match: find a source member whose translated logical name equals D's logical name (using StringComparer.Ordinal or OrdinalIgnoreCase per CaseSensitive).
 
-3. If no direct match, try flattening: split D's logical name into capitalized segments ["Customer", "Name"]. Walk the source: source.Customer.Name. If the chain resolves and the leaf type is assignment-compatible (or a registered map exists), accept it.
+3. If no direct match, try flattening: split D's logical name into capitalized segments ["Customer", "Name"]. Walk the source: source.Customer.Name. If the chain resolves and the leaf type is assignment-compatible (or a registered map exists), accept it. An intermediate member may itself have a multi-word name: `BillingAddressCity` resolves to `BillingAddress.City`. An exact same-name member always wins over a flattened path.
 
 4. If still no match, leave the PropertyMap unresolved — validation (§8) will surface it later.
 ```
@@ -678,7 +682,7 @@ If the destination has no parameterless constructor:
 
 The implementer must handle two source/destination collection shapes:
 
-**Sequence-to-sequence** (any `IEnumerable<TSource>` → any of `List<TDest>`, `IList<TDest>`, `ICollection<TDest>`, `IEnumerable<TDest>`, `TDest[]`):
+**Sequence-to-sequence** (any `IEnumerable<TSource>` → any of `List<TDest>`, `IList<TDest>`, `ICollection<TDest>`, `IEnumerable<TDest>`, `TDest[]`, `ISet<TDest>`, `IReadOnlySet<TDest>`, or a concrete collection type with a public constructor whose single parameter is exactly `IEnumerable<TDest>`):
 
 For destination `List<TDest>` / `IList<TDest>` / `ICollection<TDest>` / `IEnumerable<TDest>`:
 ```csharp
@@ -709,6 +713,8 @@ For destination `TDest[]`:
 };
 ```
 
+For `ISet<TDest>` / `IReadOnlySet<TDest>` the element-wise mapped list is passed to `new HashSet<TDest>(list)`; for a concrete type with a public constructor whose single parameter is exactly `IEnumerable<TDest>` (for example `HashSet<TDest>`) it is passed to that constructor, with the elements in source enumeration order, so the final order is whatever that constructor produces (a `Stack<TDest>` built from a `Stack<TSource>` comes out reversed). The element map is not resolved until a non-null element needs it, so an empty or all-null collection maps even when no map is registered for the element pair. Any other destination collection type throws `AtlasMappingException` (`CollectionDestinations`).
+
 **Dictionary-to-dictionary** (`Dictionary<KS,VS>` → `Dictionary<KD,VD>`):
 ```csharp
 (Dictionary<KS,VS> src) =>
@@ -724,7 +730,7 @@ Key and value mappings each go through the registry (or are direct assignments w
 `<item-mapping-expression>` is the registry lookup form from §7.2 row 6.
 
 ### 7.5 Null-source policy (v1)
-- Reference-typed source on the entry point: returns `default(TDestination)` (or for collections, an empty destination collection per §7.4).
+- Reference-typed source on the entry point (`Map<TDestination>(object)` and `Map<TSource, TDestination>`): returns `default(TDestination)`, which is `null` for a collection destination too. A null collection *member* is different: `InvokeToList`, `InvokeToArray` and `InvokeToDictionary` give an empty destination collection (§7.4).
 - Reference-typed source member on a flattened path: yields `default(TLeaf)` (null-coalesce at each step of the walk).
 - Update-in-place with a null source is a **no-op** (no exception, no mutation).
 
@@ -737,7 +743,7 @@ var lambda = ExecutionPlanBuilder.Build(typeMap, registry);   // LambdaExpressio
 var del    = lambda.Compile();                                 // Delegate
 registry.Register(typeMap.Pair, del);
 ```
-`CompileMappings()` iterates every registered `TypeMap` and runs the above. Lazy (first-use) compilation is also supported: `IMapper.Map<>` falls through a missing-delegate case to `MappingCompiler.Compile(typeMap, registry)` and inserts before invoking. The lazy path is internally synchronized with a `Lock` (.NET 9+ `System.Threading.Lock`) per `TypePair` to prevent duplicate compiles under concurrency.
+`CompileMappings()` iterates every registered `TypeMap` and runs the above. Lazy (first-use) compilation is also supported: `IMapper.Map<>` falls through a missing-delegate case to `MappingCompiler.Compile(typeMap, registry)` and inserts before invoking. Lookups of already compiled delegates take no lock; only compilation is synchronized, with one `Lock` (.NET 9+ `System.Threading.Lock`) per registry, so concurrent callers see a single compile per `TypePair`.
 
 ---
 
@@ -764,6 +770,8 @@ output: throws AtlasConfigurationException with all errors, or returns silently
         either a PropertyMap or an explicit Ignore on the source side.
 3. If errors.Count > 0: throw AtlasConfigurationException(errors).
 ```
+
+The implementation also checks the result type of `MapFrom` expressions, the constructor parameters of classes built through a constructor (non-record classes with no public parameterless constructor), and collection members (a destination collection type the mapper cannot build, or element types with no registered map). With `MemberList.Source`, source members read inside `MapFrom` expressions count as consumed. An abstract source or destination with no `Include` is reported.
 
 ### 8.2 What "implicitly legal" means
 - Identical types.

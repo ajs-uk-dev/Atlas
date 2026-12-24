@@ -123,6 +123,12 @@ internal sealed class TypeMap
     public bool PreserveReferences { get; set; }
 
     public Delegate? CustomConverter { get; set; }
+
+    /// <summary>
+    /// A <c>Func&lt;TSource, TDestination, TDestination&gt;</c> that converts into an existing
+    /// destination. Set only by <c>ConvertUsing&lt;TConverter&gt;()</c>; a delegate converter has none.
+    /// </summary>
+    public Delegate? CustomUpdateConverter { get; set; }
     public bool IsSealed { get; private set; }
 
     public TypePair Pair => new(SourceType, DestinationType);
