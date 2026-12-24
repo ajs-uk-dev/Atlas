@@ -26,10 +26,11 @@ internal static class ProjectionValidator
         List<ProjectionDiagnostic> diagnostics,
         int maxDepth)
     {
-        if (depth >= maxDepth) return;
+        var tm = registry.GetTypeMap(pair);
+        var isEnumMap = tm is not null && EnumMapProjection.IsEnumMap(tm);
+        if (depth >= maxDepth && !isEnumMap) return;
         if (!visited.Add(pair)) return;
 
-        var tm = registry.GetTypeMap(pair);
         if (tm is null)
         {
             diagnostics.Add(new ProjectionDiagnostic(
@@ -83,10 +84,11 @@ internal static class ProjectionValidator
             return;
         }
 
-        ValidateConversion(leaf, pm.DestinationType, depth, registry, visited, diagnostics, maxDepth);
+        ValidateConversion(pm.Name, leaf, pm.DestinationType, depth, registry, visited, diagnostics, maxDepth);
     }
 
     private static void ValidateConversion(
+        string member,
         Type from,
         Type to,
         int depth,
@@ -109,8 +111,13 @@ internal static class ProjectionValidator
         // Dictionary<,> destinations are out-of-scope for v1; the validator does not special-case them.
         if (!inlinesSelfMap && IsCollection(from) && IsCollection(to))
         {
+            if (!ProjectedCollection.CanBuild(from, to))
+            {
+                diagnostics.Add(new ProjectionDiagnostic(from, to, member, CollectionDestinations.UnsupportedMessage(from, to)));
+                return;
+            }
             ValidateConversion(
-                GetEnumerableElementType(from)!, GetEnumerableElementType(to)!,
+                member, GetEnumerableElementType(from)!, GetEnumerableElementType(to)!,
                 depth + 1, registry, visited, diagnostics, maxDepth);
             return;
         }

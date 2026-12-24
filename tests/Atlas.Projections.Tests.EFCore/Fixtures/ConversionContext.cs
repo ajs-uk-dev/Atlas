@@ -37,6 +37,8 @@ public class CvKindRow
 
 public class CvOwnerDto { public List<CvDtoKind> Kinds { get; set; } = new(); }
 public class CvBodiesDto { public List<string> Bodies { get; set; } = new(); }
+public class CvBodySetDto { public HashSet<string> Bodies { get; set; } = new(); }
+public class CvBodyISetDto { public ISet<string> Bodies { get; set; } = new HashSet<string>(); }
 
 public class CvStockDto { public int Stock { get; set; } }
 public class CvKindDto { public CvDtoKind Kind { get; set; } }
