@@ -919,7 +919,7 @@ A user who needs derived-type predicates can use `Where(d => d is OnlineOrderDto
 
 ### 8.3 #3 Enum surface
 
-**Status: works.** A registered enum → enum map is translated to a nested conditional expression (a SQL `CASE`) by `EnumMapProjection`, using the same per-value rules (`MapValue`, `Ignore`, strategy, fallback) as in-memory mapping. A map with unresolved source values is rejected, because a projection cannot throw per value. Predicates against enum-typed destination members translate to predicates against the equivalently-typed source members.
+**Status: works.** A registered enum → enum map is translated to a nested conditional expression (a SQL `CASE`) by `EnumMapProjection`, using the same per-value rules (`MapValue`, `Ignore`, strategy, fallback) as in-memory mapping. A map with unresolved source values is rejected, because a projection cannot throw per value. A source value outside the defined set projects to the map's `WithFallback` value when one is set, otherwise to the raw numeric value cast to the destination enum (a projection cannot throw). A collection of mapped enums projects element by element. With a registered `E1`→`E2` map, `E1?`→`E2?`, `E1?`→`E2` and `E1`→`E2?` follow in-memory mapping, which uses the default by-value conversion for these shapes (null gives `default`). Predicates against enum-typed destination members translate to predicates against the equivalently-typed source members.
 
 ### 8.4 #4 Reverse mapping (`ReverseMap`)
 

@@ -17,7 +17,7 @@
 4. Per-member overrides: `MapFrom(expression)`, `MapFrom(constant)`, `Ignore()`.
 5. Per-constructor-parameter overrides for record / immutable destinations.
 6. Custom type converters (`ITypeConverter<TSource, TDestination>`).
-7. Collections (source `IEnumerable<T>` / `T[]` / `List<T>` → destination `T[]`, anything a `List<T>` is assignable to, `ISet<T>` / `IReadOnlySet<T>` built as `HashSet<T>`, or a concrete type with a public constructor taking `IEnumerable<T>`) and dictionaries (`Dictionary<K,V>` → `Dictionary<K,V>`).
+7. Collections (source `IEnumerable<T>` / `T[]` / `List<T>` → destination `T[]`, anything a `List<T>` is assignable to, `ISet<T>` / `IReadOnlySet<T>` built as `HashSet<T>`, or a concrete type with a public constructor whose single parameter is exactly `IEnumerable<T>`) and dictionaries (`Dictionary<K,V>` → `Dictionary<K,V>`).
 8. New-instance and update-in-place mapping shapes.
 9. Runtime configuration validation (`AssertConfigurationIsValid`) with structured error reporting.
 10. Explicit eager compilation (`CompileMappings`) and automatic eager compile inside `AddAtlas`.
@@ -291,7 +291,7 @@ public interface IMapper
 }
 ```
 
-`Map<TDestination>(object source)` resolves the map by the runtime type of `source`: an exact map first, then base types nearest first, then the most specific registered interface; the choice is cached per runtime type. `Map(source, destination)` dispatches to an included derived map when the runtime source type matches and the destination instance is of the derived destination type. For a map configured with `ConvertUsing<TConverter>()` it passes the existing destination to `ITypeConverter.Convert(source, destination)`; for a delegate-form `ConvertUsing(Func<,>)` map it throws `AtlasMappingException`, because the method returns nothing and the converter's result cannot reach the caller.
+`Map<TDestination>(object source)` resolves the map by the runtime type of `source`: an exact map first, then base types nearest first, then the most specific registered interface; the choice is cached per runtime type. `Map(source, destination)` dispatches to an included derived map when the runtime source type matches and the destination instance is of the derived destination type. For a map configured with `ConvertUsing<TConverter>()` it passes the existing destination to `ITypeConverter.Convert(source, destination)` (the converter must write into it; its return value is ignored because the method returns nothing); for a delegate-form `ConvertUsing(Func<,>)` map it throws `AtlasMappingException`, because the method returns nothing and the converter's result cannot reach the caller.
 
 ### 4.2 `Atlas.MapperConfiguration`
 ```csharp
@@ -682,7 +682,7 @@ If the destination has no parameterless constructor:
 
 The implementer must handle two source/destination collection shapes:
 
-**Sequence-to-sequence** (any `IEnumerable<TSource>` → any of `List<TDest>`, `IList<TDest>`, `ICollection<TDest>`, `IEnumerable<TDest>`, `TDest[]`, `ISet<TDest>`, `IReadOnlySet<TDest>`, or a concrete collection type with a public constructor taking `IEnumerable<TDest>`):
+**Sequence-to-sequence** (any `IEnumerable<TSource>` → any of `List<TDest>`, `IList<TDest>`, `ICollection<TDest>`, `IEnumerable<TDest>`, `TDest[]`, `ISet<TDest>`, `IReadOnlySet<TDest>`, or a concrete collection type with a public constructor whose single parameter is exactly `IEnumerable<TDest>`):
 
 For destination `List<TDest>` / `IList<TDest>` / `ICollection<TDest>` / `IEnumerable<TDest>`:
 ```csharp
@@ -713,7 +713,7 @@ For destination `TDest[]`:
 };
 ```
 
-For `ISet<TDest>` / `IReadOnlySet<TDest>` the element-wise mapped list is passed to `new HashSet<TDest>(list)`; for a concrete type with a public constructor taking `IEnumerable<TDest>` (for example `HashSet<TDest>`) it is passed to that constructor. Any other destination collection type throws `AtlasMappingException` (`CollectionDestinations`).
+For `ISet<TDest>` / `IReadOnlySet<TDest>` the element-wise mapped list is passed to `new HashSet<TDest>(list)`; for a concrete type with a public constructor whose single parameter is exactly `IEnumerable<TDest>` (for example `HashSet<TDest>`) it is passed to that constructor, with the elements in source enumeration order, so the final order is whatever that constructor produces (a `Stack<TDest>` built from a `Stack<TSource>` comes out reversed). The element map is not resolved until a non-null element needs it, so an empty or all-null collection maps even when no map is registered for the element pair. Any other destination collection type throws `AtlasMappingException` (`CollectionDestinations`).
 
 **Dictionary-to-dictionary** (`Dictionary<KS,VS>` → `Dictionary<KD,VD>`):
 ```csharp
@@ -730,7 +730,7 @@ Key and value mappings each go through the registry (or are direct assignments w
 `<item-mapping-expression>` is the registry lookup form from §7.2 row 6.
 
 ### 7.5 Null-source policy (v1)
-- Reference-typed source on the entry point: returns `default(TDestination)` (or for collections, an empty destination collection per §7.4).
+- Reference-typed source on the entry point (`Map<TDestination>(object)` and `Map<TSource, TDestination>`): returns `default(TDestination)`, which is `null` for a collection destination too. A null collection *member* is different: `InvokeToList`, `InvokeToArray` and `InvokeToDictionary` give an empty destination collection (§7.4).
 - Reference-typed source member on a flattened path: yields `default(TLeaf)` (null-coalesce at each step of the walk).
 - Update-in-place with a null source is a **no-op** (no exception, no mutation).
 

@@ -249,7 +249,7 @@ input: typeMaps: List<TypeMap>, pairIndex: Dictionary<TypePair, TypeMap>
      tm.IncludedDerived.Sort(MostDerivedFirstComparer)
 ```
 
-The implementation (`InheritanceMerger.SortMostDerivedFirst`) has no `MostDerivedFirstComparer` type. It orders the pairs by the inheritance depth of the source type (base-class count plus interface count), deepest first, with a stable sort. A derived type therefore always precedes its bases, whatever the number of included maps; equal depths keep registration order.
+The implementation (`InheritanceMerger.SortMostDerivedFirst`) has no `MostDerivedFirstComparer` type. It produces a stable topological order: repeatedly it takes the first remaining pair for which no other remaining pair has a source type that derives from (or implements) its source type. A derived type therefore always precedes its bases, whatever the number of included maps; apart from that, registration order is kept.
 
 **TopologicalSort**: sorts so that for every edge `derived.IncludedBases → base`, the base appears before the derived in the result. Standard Kahn's algorithm. Cycles are impossible by C# type-system construction (`A : B : A` would be a compile error), so no cycle handling needed.
 
@@ -282,7 +282,7 @@ For each basePm in baseTm.PropertyMaps:
 
 `OverwriteWithBase` copies the same fields onto an existing `derivedPm` in place, preserving `derivedPm.DestinationProperty`.
 
-The pseudocode matches properties by name only. The implementation also merges `ForCtorParam` bindings (matched to the derived constructor's parameter by name, case-insensitively) and `ForPath` bindings (the path is rebuilt against the derived destination type, and the binding is skipped when a step is missing). The derived map's own explicit configuration wins in each case. Base hooks are merged once: when a derived map is also reachable through a sibling that already received the base hooks, they are not passed on again, so each base hook runs once.
+The pseudocode matches properties by name only. The implementation also merges `ForCtorParam` bindings (matched to the derived constructor's parameter by name, case-insensitively) and `ForPath` bindings (the path is rebuilt against the derived destination type, and the binding is skipped when a step is missing). The derived map's own explicit configuration wins in each case. An inherited `ForPath` is skipped when the derived map has its own explicit binding on the same path, on a prefix of it (including its top member) or on a longer path under it. An inherited `ForCtorParam` is matched against the constructor the plan uses for the derived type (`ConfigurationValidator.SelectConstructorUsedByPlan`) and otherwise applies to the derived type's writable property of the same name. Hooks are not merged by `MergeBaseConfig`: `InheritanceMerger.InheritHooks` gives each derived map the hooks of all its ancestors in one pass, each hook object once however many include paths lead to the map (base-first for `BeforeMap`, nearest-first for `AfterMap`). A hook registered twice on purpose on one map is two hook objects and still runs twice.
 
 ### 6.3 Why convention-resolved base config doesn't propagate
 

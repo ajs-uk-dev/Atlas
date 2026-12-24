@@ -349,7 +349,7 @@ CreateMap<Order, OrderDto>()
 
 The expression can compute, transform, or compose anything. It runs through Atlas's expression-tree compilation and is also translatable to SQL via `ProjectTo` (when the expression is provider-friendly).
 
-A `ForMember` selector must be a single property access on the destination (`d => d.Name`). A nested selector such as `d => d.Inner.Name` throws `ArgumentException` at configuration time, and the message points to `ForPath`.
+A `ForMember` selector must be a single property access on the destination (`d => d.Name`); the receiver may be the parameter behind a cast or interface conversion. A nested selector such as `d => d.Inner.Name` throws `ArgumentException` at configuration time, and the message points to `ForPath`.
 
 ### `MapFrom(constant)`
 
@@ -463,7 +463,7 @@ CreateMap<Order, OrderDto>()
 
 Inline converters are in-memory only — `Atlas.Projections.ProjectTo` rejects them because the provider can't translate the delegate. A `ConvertUsing` map is rejected whether it is reached by convention or through a `MapFrom` binding.
 
-With update-in-place `Map(source, destination)`, a map configured with `ConvertUsing<TConverter>()` passes the existing destination to `ITypeConverter.Convert(source, destination)`. A map configured with the delegate form `ConvertUsing(Func<,>)` throws `AtlasMappingException`, because the method returns nothing and the converter's result cannot reach the caller.
+With update-in-place `Map(source, destination)`, a map configured with `ConvertUsing<TConverter>()` passes the existing destination to `ITypeConverter.Convert(source, destination)`; the converter must write into it, and its return value is ignored because the method returns nothing. A map configured with the delegate form `ConvertUsing(Func<,>)` throws `AtlasMappingException`, because the method returns nothing and the converter's result cannot reach the caller.
 
 ---
 
@@ -475,12 +475,12 @@ With update-in-place `Map(source, destination)`, a map configured with `ConvertU
 |---|---|---|
 | `IEnumerable<T>` | `List<T>` / `IList<T>` / `ICollection<T>` / `IEnumerable<T>` / `T[]` | ✅ |
 | `IEnumerable<T>` | `ISet<T>` / `IReadOnlySet<T>` (built as `HashSet<T>`) | ✅ |
-| `IEnumerable<T>` | A concrete collection type with a public constructor taking `IEnumerable<T>` (for example `HashSet<T>`) | ✅ |
+| `IEnumerable<T>` | A concrete collection type with a public constructor whose single parameter is exactly `IEnumerable<T>` (for example `HashSet<T>`) | ✅ |
 | `T[]` | (any of the above) | ✅ |
 | `List<T>` | (any of the above) | ✅ |
 | `Dictionary<K, V>` | `Dictionary<K, V>` | ✅ |
 
-Any other destination collection type throws `AtlasMappingException`, and `AssertConfigurationIsValid()` reports it.
+Elements are passed to a constructor-built collection in source enumeration order, so the final order is whatever that constructor produces (a `Stack<T>` built from a `Stack<T>` comes out reversed). Any other destination collection type throws `AtlasMappingException`, and `AssertConfigurationIsValid()` reports it.
 
 Atlas maps each element through the `(TSourceElement, TDestinationElement)` typemap. You must register the element pair separately:
 
@@ -506,7 +506,7 @@ IEnumerable<OrderDto> seq = mapper.Map<IEnumerable<OrderDto>>(orders);
 List<OrderDto> dtos2  = mapper.Map<List<Order>, List<OrderDto>>(orders); // typed overload
 ```
 
-Atlas detects that both sides are collections and maps element-by-element through the element typemap (the same machinery used for nested collection properties). A top-level call always produces a **new** collection — `Map<List<int>>(list)` returns a fresh list, not the source. If the element pair isn't registered (and the element types differ), the per-element map throws the usual `InvalidOperationException: No map registered for ...`.
+Atlas detects that both sides are collections and maps element-by-element through the element typemap (the same machinery used for nested collection properties). A top-level call always produces a **new** collection — `Map<List<int>>(list)` returns a fresh list, not the source. If the element pair isn't registered (and the element types differ), the per-element map throws the usual `InvalidOperationException: No map registered for ...`. The element map is not resolved until a non-null element needs it, so an empty or all-null collection maps even when no map is registered for the element pair.
 
 `Dictionary<K, V>` is not auto-mapped at the top level — register the dictionary pair explicitly, or map it as a nested property.
 
@@ -537,7 +537,7 @@ mapper.Map(source, existingDto);
 
 `Ignore()`'d members preserve their existing values instead of being reset to `default(T)`. This is the key difference from fresh `Map<TDest>()`.
 
-If the source's runtime type matches an included derived map and the destination instance is of the derived destination type, the derived map is used. A map configured with `ConvertUsing<TConverter>()` receives the existing destination; a map configured with the delegate form `ConvertUsing(Func<,>)` throws `AtlasMappingException` (see the `ConvertUsing` section).
+If the source's runtime type matches an included derived map and the destination instance is of the derived destination type, the derived map is used. A map configured with `ConvertUsing<TConverter>()` receives the existing destination and must write into it (its return value is ignored); a map configured with the delegate form `ConvertUsing(Func<,>)` throws `AtlasMappingException` (see the `ConvertUsing` section).
 
 ---
 
@@ -758,7 +758,7 @@ CreateMap<Dog, DogDto>().IncludeBase<Animal, AnimalDto>();
 
 Member-level configuration on the base flows into the derived map via `InheritanceMerger`. Explicit (derived) config beats explicit (base) config beats convention. `ForCtorParam` and `ForPath` bindings are inherited in the same way.
 
-Included derived maps are dispatched most-derived first, whatever their number. They are ordered by inheritance depth, so a derived type always precedes its bases; equal depths keep registration order. A base map's hooks run once even when a derived map is reachable through two ancestors.
+Included derived maps are dispatched most-derived first, whatever their number. The order is a stable topological order: a pair whose source type derives from (or implements) another included pair's source type comes first, and otherwise registration order is kept. A base map's hooks reach a derived map once however many include paths lead to it; a hook registered twice on purpose on one map still runs twice. An inherited `ForPath` is skipped when the derived map has its own explicit binding on the same path, on a prefix of it (including its top member) or on a longer path under it. An inherited `ForCtorParam` is matched against the constructor the plan uses for the derived type, and otherwise applies to the derived type's writable property of the same name.
 
 ### Collection-element dispatch
 
@@ -827,7 +827,7 @@ new MapperConfiguration(cfg =>
 
 ### In `ProjectTo`
 
-`ProjectTo` translates a registered enum-to-enum map into a conditional expression (a SQL `CASE` on providers that support it) using the same per-value rules as in-memory mapping. A map with unresolved source values is rejected by projection validation, because a projection cannot throw per value. For the same reason, an enum value outside the defined set cannot throw in a projection.
+`ProjectTo` translates a registered enum-to-enum map into a conditional expression (a SQL `CASE` on providers that support it) using the same per-value rules as in-memory mapping. A map with unresolved source values is rejected by projection validation, because a projection cannot throw per value. A source value outside the defined set projects to the map's `WithFallback` value when one is set, otherwise to the raw numeric value cast to the destination enum (a projection cannot throw). A collection of mapped enums projects element by element. With a registered `E1`→`E2` map, `E1?`→`E2?`, `E1?`→`E2` and `E1`→`E2?` follow in-memory mapping, which uses the default by-value conversion for these shapes (null gives `default`). A `MapFrom` that returns a different collection type whose elements are the same type or convertible is accepted (for example `MapFrom(s => s.Items.Select(i => i.Name))` into `List<string>`).
 
 ---
 
@@ -1135,7 +1135,7 @@ Top-level wins over dot-notation siblings.
 - Dict → POCO writes only properties with a public setter; POCO → dict reads only properties with a public getter.
 - Nullable value-type properties convert; a null value stays null.
 - An integral value converts to an enum like a C# cast. Enum names still parse case-insensitively.
-- All conversions and parsing use the invariant culture.
+- All conversions and parsing use the invariant culture. Values of user-defined `IConvertible` types, and `DBNull`, convert to `string` (and to the other primitive targets) through `Convert.ChangeType` with the invariant culture.
 - POCO → dict decides by the value's runtime type. Primitives, `string`, `decimal`, `Guid`, `DateTime`, `DateTimeOffset`, `DateOnly`, `TimeOnly`, `TimeSpan` and similar scalar types are stored as they are; enums are stored as their underlying number.
 - A string value is treated as a collection only when the element type is `char`; otherwise `AtlasMappingException` is thrown.
 - Errors raised by a nested map reach the caller with their original exception type.
@@ -1194,7 +1194,7 @@ var teamDto = mapper.Map<List<PersonDto>>(team);
 - `Include<>` / `IncludeBase<>` (base→derived OR semantics)
 - Open-generic template → closed-pair materialization
 
-A top-level collection or dictionary whose elements use a flagged map gets a reference-tracking context, and so does an unflagged base map with a flagged included derived map. An unflagged object map with a flagged *member* gets none: flag the outermost map.
+A top-level collection or dictionary whose elements use a flagged map gets a reference-tracking context, and so does an unflagged base map with a flagged included derived map. An unflagged object map with a flagged *member* gets none: flag the outermost map. Value-type (struct) destinations take no part in reference tracking. Once a call has a reference-tracking context, every map in that call uses it, flagged or not, so with a top-level collection that reaches a flagged map, a repeated unflagged element maps to one shared instance.
 
 ### Cache scope
 
@@ -1267,7 +1267,7 @@ public class OrderDto { ... }
 |---|---|
 | `[Skip]` | `ForMember(d => d.X, opt => opt.Ignore())` |
 | `[From("Path")]` | `ForMember(d => d.X, opt => opt.MapFrom(s => s.Path))` (with dotted-path support) |
-| `[DefaultWhenNull(value)]` | `ForMember(d => d.X, opt => opt.NullSubstitute(value))`; without `[From]`, the source member is resolved by convention (flattening and naming conventions included), and an unresolvable source is a configuration error |
+| `[DefaultWhenNull(value)]` | `ForMember(d => d.X, opt => opt.NullSubstitute(value))`; without `[From]`, a source that needs conventions (flattening, naming conventions) is resolved when the configuration is built, so the order of `AddMaps` and option assignments does not matter, and an unresolvable source raises `AtlasConfigurationException` from `new MapperConfiguration(...)` |
 
 ### Combining attributes
 
