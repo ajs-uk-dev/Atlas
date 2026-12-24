@@ -347,7 +347,7 @@ internal static class AttributeScanner
         foreach (var member in members)
         {
             var access = Expression.Property(current, member);
-            current = current.Type.IsClass && current != srcParam
+            current = !current.Type.IsValueType && current != srcParam
                 ? Expression.Condition(
                     Expression.ReferenceEqual(current, Expression.Constant(null, current.Type)),
                     Expression.Default(access.Type),
