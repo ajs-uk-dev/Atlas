@@ -43,6 +43,13 @@ internal static class EnumMapProjection
 
     public static Expression Build(TypeMap tm, Expression source)
     {
+        if (tm.CustomConverter is not null)
+            throw new AtlasProjectionException(new[]
+            {
+                new ProjectionDiagnostic(
+                    tm.SourceType, tm.DestinationType, DiagnosticMember, ProjectionCompatibility.CustomConverterReason)
+            });
+
         var config = tm.EnumConfig ?? DefaultConfig;
         ThrowIfUnresolved(tm.SourceType, tm.DestinationType, config);
         return BuildChain(tm.SourceType, tm.DestinationType, config, source);

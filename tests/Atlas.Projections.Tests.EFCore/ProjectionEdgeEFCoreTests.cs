@@ -83,4 +83,30 @@ public class ProjectionEdgeEFCoreTests
 
         Assert.Equal(new[] { CvDtoKind.Active, CvDtoKind.Archived }, result.Kinds);
     }
+
+    [Fact]
+    public void ProjectTo_NavigationCollectionIntoHashSet_ProjectsDistinctElements()
+    {
+        using var ctx = BlogContext.CreateInMemory();
+        ctx.Seed();
+        var cfg = new MapperConfiguration(c => c.CreateMap<Blog, CvBodySetDto>(MemberList.None)
+            .ForMember(d => d.Bodies, o => o.MapFrom(s => s.Posts.Select(p => p.Body))));
+
+        var result = ctx.Blogs.ProjectTo<CvBodySetDto>(cfg).Single();
+
+        Assert.Equal(new[] { "p1", "p2" }, result.Bodies.OrderBy(b => b));
+    }
+
+    [Fact]
+    public void ProjectTo_NavigationCollectionIntoISet_ProjectsDistinctElements()
+    {
+        using var ctx = BlogContext.CreateInMemory();
+        ctx.Seed();
+        var cfg = new MapperConfiguration(c => c.CreateMap<Blog, CvBodyISetDto>(MemberList.None)
+            .ForMember(d => d.Bodies, o => o.MapFrom(s => s.Posts.Select(p => p.Body))));
+
+        var result = ctx.Blogs.ProjectTo<CvBodyISetDto>(cfg).Single();
+
+        Assert.Equal(new[] { "p1", "p2" }, result.Bodies.OrderBy(b => b));
+    }
 }

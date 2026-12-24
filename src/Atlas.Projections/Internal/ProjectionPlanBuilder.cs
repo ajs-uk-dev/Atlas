@@ -205,11 +205,7 @@ internal static class ProjectionPlanBuilder
             sourceExpr,
             selector);
 
-        if (targetType.IsArray)
-            return Expression.Call(typeof(Enumerable), nameof(Enumerable.ToArray), new[] { dstElem }, selectCall);
-        if (IsListLike(targetType))
-            return Expression.Call(typeof(Enumerable), nameof(Enumerable.ToList), new[] { dstElem }, selectCall);
-        return selectCall; // IEnumerable<T> destination
+        return ProjectedCollection.Finish(selectCall, targetType, dstElem);
     }
 
     private static LambdaExpression BuildElementSelector(
@@ -396,15 +392,6 @@ internal static class ProjectionPlanBuilder
 
     private static bool IsCollection(Type t) =>
         t != typeof(string) && typeof(System.Collections.IEnumerable).IsAssignableFrom(t);
-
-    private static bool IsListLike(Type t)
-    {
-        if (!t.IsGenericType) return false;
-        var def = t.GetGenericTypeDefinition();
-        return def == typeof(List<>) || def == typeof(IList<>) ||
-               def == typeof(ICollection<>) || def == typeof(IReadOnlyList<>) ||
-               def == typeof(IReadOnlyCollection<>);
-    }
 
     private static Type? GetEnumerableElementType(Type t)
     {
